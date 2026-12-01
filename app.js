@@ -81,8 +81,9 @@ async function init() {
     refreshCurrentPageSnapshot()
   ]);
   let libraryWarning = null;
-  const libraryReady = await refreshLocalArchiveIndex(false).catch((error) => {
+  const libraryReady = await refreshLocalArchiveIndex(false).catch(async (error) => {
     libraryWarning = readableError(error);
+    await refreshLibraryStatus();
     return false;
   });
   const originalCount = state.updates.length;
@@ -98,7 +99,6 @@ async function init() {
     await saveAppState(state);
   }
   await refreshDirectoryStatus();
-  await refreshLibraryStatus();
   renderAll();
   if (imported.length > 0) {
     showToast(`已从当前页面加入 ${imported.length} 个章节。`, "success");
@@ -468,18 +468,20 @@ async function refreshDirectoryStatus() {
 async function handleLibraryAction() {
   if (busy) return;
   try {
-    if (libraryHandle && await queryLibraryPermission(libraryHandle) === "prompt") {
-      if (await ensureLibraryPermission(libraryHandle, true)) {
-        await refreshLocalArchiveIndex(false);
-        await refreshLibraryStatus();
+    if (elements["library-status"]?.dataset.state === "prompt") {
+      if (await refreshLocalArchiveIndex(true)) {
         renderAll();
         showToast("已恢复本地漫画库读取权限。", "success");
         return;
       }
+      showToast("漫画库读取授权未完成，请重新授权或选择目录。", "warning");
+      return;
     }
     libraryHandle = await chooseLibraryDirectory();
-    await refreshLocalArchiveIndex(false);
-    await refreshLibraryStatus();
+    if (!await refreshLocalArchiveIndex(false)) {
+      showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
+      return;
+    }
     renderAll();
     showToast(`已连接本地漫画库：${libraryHandle.name}`, "success");
   } catch (error) {
@@ -502,7 +504,8 @@ async function refreshLibraryStatus() {
     : permission === "prompt" ? "需要授权"
       : permission === "missing" ? "未连接" : "目录不可用";
   button.textContent = permission === "granted" ? "更换漫画库"
-    : permission === "prompt" ? "重新授权" : "选择漫画库";
+    : permission === "prompt" ? "重新授权"
+      : permission === "missing" ? "选择漫画库" : "重新选择漫画库";
 }
 
 function localArchiveFor(comicName, title, aid) {
@@ -521,6 +524,7 @@ async function refreshLocalArchiveIndex(requestPermission = false, extraComicNam
   localArchiveIndex = null;
   localArchiveCount = 0;
   if (!libraryHandle || !await ensureLibraryPermission(libraryHandle, requestPermission)) {
+    await refreshLibraryStatus();
     return false;
   }
   const comicNames = [
@@ -791,8 +795,10 @@ async function scanForUpdates() {
   setBusy(true, "正在核对本地漫画库…");
   try {
     if (!await refreshLocalArchiveIndex(true)) {
-      await refreshLibraryStatus();
-      showToast("请先选择并授权本地漫画库，再检查更新。", "warning");
+      const message = elements["library-status"]?.dataset.state === "unavailable"
+        ? "本地漫画库暂时无法访问，请重新选择漫画库后再检查更新。"
+        : "请先选择并授权本地漫画库，再检查更新。";
+      showToast(message, "warning");
       setBusy(false);
       return;
     }

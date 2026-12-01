@@ -11,6 +11,7 @@ const DB_NAME = "wnacg-directory-access";
 const STORE_NAME = "handles";
 const ROOT_KEY = "download-root";
 const LIBRARY_KEY = "comic-library-root";
+const PERMISSION_QUERY_TIMEOUT_MS = 2_000;
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -68,13 +69,26 @@ export async function chooseLibraryDirectory() {
   return handle;
 }
 
-export async function queryLibraryPermission(handle) {
+async function queryHandlePermission(handle, mode) {
   if (!handle) return "missing";
+  let timeout;
   try {
-    return await handle.queryPermission({ mode: "read" });
+    // 已存储的目录句柄可能一直等不到 Chrome 返回权限状态。
+    return await Promise.race([
+      handle.queryPermission({ mode }),
+      new Promise((resolve) => {
+        timeout = setTimeout(() => resolve("unavailable"), PERMISSION_QUERY_TIMEOUT_MS);
+      })
+    ]);
   } catch {
     return "unavailable";
+  } finally {
+    clearTimeout(timeout);
   }
+}
+
+export function queryLibraryPermission(handle) {
+  return queryHandlePermission(handle, "read");
 }
 
 export async function ensureLibraryPermission(handle, request = false) {
@@ -91,7 +105,7 @@ export async function ensureLibraryWritePermission(handle, request = false) {
   if (!handle) return false;
   try {
     const options = { mode: "readwrite" };
-    const current = await handle.queryPermission(options);
+    const current = await queryDirectoryPermission(handle);
     if (current === "granted") return true;
     return Boolean(request && current === "prompt" &&
       await handle.requestPermission(options) === "granted");
@@ -229,13 +243,8 @@ export async function removeLocalArchive(rootHandle, archive) {
   await directory.removeEntry(fileName);
 }
 
-export async function queryDirectoryPermission(handle) {
-  if (!handle) return "missing";
-  try {
-    return await handle.queryPermission({ mode: "readwrite" });
-  } catch {
-    return "unavailable";
-  }
+export function queryDirectoryPermission(handle) {
+  return queryHandlePermission(handle, "readwrite");
 }
 
 export async function ensureDirectoryPermission(handle, request = false) {

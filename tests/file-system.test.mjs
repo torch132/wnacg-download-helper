@@ -331,3 +331,17 @@ test("替换旧 ZIP 时单独请求漫画库写入权限，拒绝时不允许删
   assert.equal(await fileSystem.ensureLibraryWritePermission(handle, true), false);
   assert.deepEqual(modes, ["query:readwrite", "query:readwrite", "request:readwrite"]);
 });
+
+test("Chrome 未返回旧目录的权限时可退出查重和保存目录检查", { timeout: 5_000 }, async () => {
+  const stalled = {
+    queryPermission: () => new Promise(() => {}),
+    requestPermission: () => assert.fail("权限查询超时后应重新选择目录")
+  };
+  assert.deepEqual(await Promise.all([
+    fileSystem.queryLibraryPermission(stalled),
+    fileSystem.queryDirectoryPermission(stalled),
+    fileSystem.ensureLibraryPermission(stalled, true),
+    fileSystem.ensureDirectoryPermission(stalled, true),
+    fileSystem.ensureLibraryWritePermission(stalled, true)
+  ]), ["unavailable", "unavailable", false, false, false]);
+});
