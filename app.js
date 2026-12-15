@@ -56,16 +56,26 @@ let localArchiveCount = 0;
 let currentPageSnapshot = null;
 let editingWatchId = null;
 let busy = false;
+let permissionPending = false;
 let pendingExternalSync = false;
 let inLocalCommit = 0;
 let activeConfirmAbort = null;
-let activeView = "updates";
 let directoryDrawerOpen = false;
 let directoryDrawerUserToggled = false;
+let directoryStatusInitialized = false;
 let lastLibraryPermission = "missing";
 let lastDirectoryPermission = "missing";
+let currentUpdateGroups = new Map();
 const expandedUpdateGroups = new Set();
 const SVG_NS = "http://www.w3.org/2000/svg";
+// 复用模块级日期格式化器单例，避免在渲染上千行历史记录时反复构造 Intl.DateTimeFormat。
+const DATE_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
 
 const elements = {};
 
@@ -156,6 +166,12 @@ async function init() {
     });
   }
   await refreshDirectoryStatus();
+  // 等待漫画库与保存目录的首次权限查询全部落定后再统一同步抽屉开合，避免双授权时的启动闪烁。
+  directoryStatusInitialized = true;
+  syncDirectoryOverview();
+  if (state.watches.length === 0 && state.updates.length === 0) {
+    setActiveView("watches");
+  }
   renderAll();
   if (imported.length > 0) {
     showToast(`已从当前页面加入 ${imported.length} 个章节。`, "success");
@@ -359,6 +375,9 @@ function collectElements() {
     "retry-failed-label",
     "updates-list",
     "updates-empty",
+    "updates-empty-title",
+    "updates-empty-desc",
+    "updates-empty-cta",
     "activity-list",
     "activity-empty",
     "clear-activity-btn",
@@ -409,12 +428,15 @@ function bindEvents() {
   elements["ignore-selected-btn"]?.addEventListener("click", ignoreSelected);
   elements["retry-failed-btn"]?.addEventListener("click", retryFailed);
   elements["clear-activity-btn"]?.addEventListener("click", clearActivity);
+  elements["updates-empty-cta"]?.addEventListener("click", () => {
+    setActiveView("watches");
+    elements["watch-prefix-input"]?.focus();
+  });
   globalThis.chrome?.storage?.onChanged?.addListener(handleStorageChanged);
 }
 
 function setActiveView(view) {
   if (!["updates", "watches", "activity"].includes(view)) return;
-  activeView = view;
   document.body.dataset.activeView = view;
   for (const tab of document.querySelectorAll("[data-view-tab]")) {
     const selected = tab.dataset.viewTab === view;
@@ -441,7 +463,7 @@ function syncDirectoryOverview() {
     healthDot.classList.toggle("is-error", hasError);
     healthDot.classList.toggle("is-warn", !hasError && hasWarn);
   }
-  if (!directoryDrawerUserToggled) {
+  if (directoryStatusInitialized && !directoryDrawerUserToggled) {
     setDirectoryDrawerOpen(!allGranted);
   }
 }
@@ -533,7 +555,8 @@ async function loadAlbumPage(page) {
 }
 
 async function handleDirectoryAction() {
-  if (busy) return;
+  if (busy || permissionPending) return;
+  permissionPending = true;
   try {
     if (directoryHandle) {
       const permission = await queryDirectoryPermission(directoryHandle);
@@ -551,6 +574,8 @@ async function handleDirectoryAction() {
     showToast(`已选择目录：${directoryHandle.name}`, "success");
   } catch (error) {
     if (error?.name !== "AbortError") showToast(readableError(error), "error");
+  } finally {
+    permissionPending = false;
   }
 }
 
@@ -619,17 +644,20 @@ async function refreshDirectoryStatus() {
 }
 
 async function handleLibraryAction() {
-  if (busy) return;
+  if (busy || permissionPending) return;
+  permissionPending = true;
   try {
-    if (elements["library-status"]?.dataset.state === "prompt") {
-      if (await refreshLocalArchiveIndex(true)) {
-        renderAll();
-        showToast("已恢复本地漫画库读取权限。", "success");
-        return;
+    if (libraryHandle) {
+      const permission = await queryLibraryPermission(libraryHandle);
+      if (permission === "prompt") {
+        if (await refreshLocalArchiveIndex(true)) {
+          renderAll();
+          showToast("已恢复本地漫画库读取权限。", "success");
+          return;
+        }
       }
-      showToast("漫画库读取授权未完成，请重新授权或选择目录。", "warning");
-      return;
     }
+    // 恢复授权未完成或需更换目录时，回落到目录选择器，避免被困在 prompt 态无法换选目录。
     libraryHandle = await chooseLibraryDirectory();
     if (!await refreshLocalArchiveIndex(false)) {
       showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
@@ -639,6 +667,8 @@ async function handleLibraryAction() {
     showToast(`已连接本地漫画库：${libraryHandle.name}`, "success");
   } catch (error) {
     if (error?.name !== "AbortError") showToast(readableError(error), "error");
+  } finally {
+    permissionPending = false;
   }
 }
 
@@ -789,7 +819,7 @@ async function refreshLocalArchiveIndex(requestPermission = false, extraComicNam
 
 async function handleWatchSubmit(event) {
   event.preventDefault();
-  if (busy) return;
+  if (busy || permissionPending) return;
   const prefix = elements["watch-prefix-input"]?.value.trim();
   if (!prefix) return;
 
@@ -804,11 +834,14 @@ async function handleWatchSubmit(event) {
   }
 
   let libraryGranted = false;
+  permissionPending = true;
   try {
     libraryGranted = Boolean(libraryHandle && await ensureLibraryPermission(libraryHandle, true));
   } catch (error) {
     showToast(readableError(error), "error");
     return;
+  } finally {
+    permissionPending = false;
   }
   if (!libraryGranted) {
     showToast("请先选择并授权本地漫画库，避免把已下载章节重新列为待下载。", "warning");
@@ -838,9 +871,9 @@ async function handleWatchSubmit(event) {
       updatedAt: new Date().toISOString()
     };
 
-    // 先拉取当前页/标签页候选，再原子写入关注项，避免中途报错污染内存 watches。
-    const tagImport = await importCurrentTagPages([watch], { includeCurrentPage: true });
-    const imported = tagImport.added;
+    // 先以非持久化模式抓完当前页/标签页候选，成功后再在单次锁内原子落盘，避免中途报错留下半提交状态。
+    const tagImport = await importCurrentTagPages([watch], { includeCurrentPage: true, persist: false });
+    let imported = [];
     await commitState((latest) => {
       if (editingWatchId) {
         latest.watches = latest.watches.map((item) => (item.id === id ? watch : item));
@@ -848,6 +881,18 @@ async function handleWatchSubmit(event) {
       } else {
         latest.watches.push(watch);
         addActivity(latest, "info", `已添加关注“${prefix}”。`);
+      }
+      if (tagImport.albums.length > 0) {
+        const result = createUpdateCandidates({
+          albums: tagImport.albums,
+          watchItems: [watch],
+          existingRecords: latest.updates,
+          findLocalArchive: localArchiveFor,
+          findLocalReplacement: localReplacementFor,
+          detectedAt: new Date().toISOString()
+        });
+        latest.updates = result.records;
+        imported = result.added;
       }
       if (imported.length > 0) {
         addActivity(
@@ -1266,8 +1311,17 @@ function handleUpdateGroupToggle(event) {
   toggle.setAttribute("aria-expanded", String(expanded));
   group?.classList.toggle("is-open", expanded);
   rows.hidden = !expanded;
-  if (expanded) expandedUpdateGroups.add(comicName);
-  else expandedUpdateGroups.delete(comicName);
+  if (expanded) {
+    expandedUpdateGroups.add(comicName);
+    // 折叠分组首次展开时再惰性创建章节行 DOM，避免大量历史章节在收起时造成渲染卡顿。
+    if (rows.dataset.rendered !== "true") {
+      const records = currentUpdateGroups.get(comicName) || [];
+      rows.replaceChildren(...records.map(renderUpdateRow));
+      rows.dataset.rendered = "true";
+    }
+  } else {
+    expandedUpdateGroups.delete(comicName);
+  }
 }
 
 function handleSelectAll(event) {
@@ -1284,7 +1338,20 @@ function handleSelectAll(event) {
         record.selected = checked;
       }
     }
-  }).then(renderAll);
+  }).then(() => {
+    // 仅同步内存分组数据、已渲染的可见复选框与操作栏计数，绝不重建折叠分组的隐藏行或丢失组头焦点。
+    const visible = visibleUpdates();
+    currentUpdateGroups = groupVisibleUpdates(visible);
+    const selectedByKey = new Map(visible.map((record) => [updateKey(record), Boolean(record.selected)]));
+    const list = elements["updates-list"];
+    if (list) {
+      for (const checkbox of list.querySelectorAll(".update-checkbox")) {
+        const key = checkbox.dataset.recordKey;
+        if (selectedByKey.has(key)) checkbox.checked = selectedByKey.get(key);
+      }
+    }
+    renderActions(visible);
+  });
 }
 
 async function ignoreSelected() {
@@ -1346,7 +1413,7 @@ async function downloadSelected() {
 }
 
 async function downloadRecords(recordKeys) {
-  if (busy) return;
+  if (busy || permissionPending) return;
   const keySet = new Set(recordKeys);
   const selected = actionableUpdates().filter((record) => keySet.has(updateKey(record)));
   if (selected.length === 0) {
@@ -1354,21 +1421,26 @@ async function downloadRecords(recordKeys) {
     return;
   }
 
-  // 仅依据本批次目标决定是否需要漫画库写权限，避免被其他勾选/未选记录牵连。
+  // 仅依据本批次目标决定是否需要漫画库写权限，并在权限询问期间防重入。
   const needsLibraryWrite = selected.some((record) => record.replacement?.source === "library");
-  if (needsLibraryWrite && !await ensureLibraryWritePermission(libraryHandle, true)) {
-    showToast("替换无修正版需要对旧 ZIP 所在漫画库授予写入权限；原文件不会被删除。", "warning");
-    return;
-  }
-  const permission = await ensureDirectoryPermission(directoryHandle, true).catch(() => false);
-  if (!permission) {
-    await refreshDirectoryStatus();
-    showToast("请先选择并授权目标目录。", "warning");
-    return;
-  }
-  if (needsLibraryWrite && !await ensureLibraryWritePermission(libraryHandle, false)) {
-    showToast("漫画库需要写入授权才能替换旧版；请再次点击下载并完成授权。", "warning");
-    return;
+  permissionPending = true;
+  try {
+    if (needsLibraryWrite && !await ensureLibraryWritePermission(libraryHandle, true)) {
+      showToast("替换无修正版需要对旧 ZIP 所在漫画库授予写入权限；原文件不会被删除。", "warning");
+      return;
+    }
+    const permission = await ensureDirectoryPermission(directoryHandle, true).catch(() => false);
+    if (!permission) {
+      await refreshDirectoryStatus();
+      showToast("请先选择并授权目标目录。", "warning");
+      return;
+    }
+    if (needsLibraryWrite && !await ensureLibraryWritePermission(libraryHandle, false)) {
+      showToast("漫画库需要写入授权才能替换旧版；请再次点击下载并完成授权。", "warning");
+      return;
+    }
+  } finally {
+    permissionPending = false;
   }
 
   setBusy(true, `准备下载 ${selected.length} 个章节…`);
@@ -1541,17 +1613,32 @@ function visibleUpdates() {
   return reconcileEquivalentChapterUpdates(state.updates);
 }
 
-function actionableUpdates() {
-  return visibleUpdates().filter((record) =>
+function actionableUpdates(visible = visibleUpdates()) {
+  return visible.filter((record) =>
     [UPDATE_STATUS.PENDING, UPDATE_STATUS.FAILED].includes(record.status)
   );
 }
 
+function groupVisibleUpdates(visible) {
+  const sorted = [...visible].sort((a, b) =>
+    String(b.detectedAt).localeCompare(String(a.detectedAt))
+  );
+  const groups = new Map();
+  for (const record of sorted) {
+    const key = record.comicName || "未分类";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(record);
+  }
+  return groups;
+}
+
 function renderAll() {
+  // 单次渲染只执行一次等价章节归并，供更新列表与操作栏统计共享复用。
+  const visible = visibleUpdates();
   renderWatches();
-  renderUpdates();
+  renderUpdates(visible);
   renderActivity();
-  renderActions();
+  renderActions(visible);
   renderLastScan();
 }
 
@@ -1608,24 +1695,29 @@ function renderWatches() {
   }
 }
 
-function renderUpdates() {
+function renderUpdates(visible = visibleUpdates()) {
   const list = elements["updates-list"];
   if (!list) return;
   list.replaceChildren();
-  const sorted = visibleUpdates().sort((a, b) =>
-    String(b.detectedAt).localeCompare(String(a.detectedAt))
-  );
-  elements["updates-empty"]?.toggleAttribute("hidden", sorted.length > 0);
-  if (sorted.length === 0 && elements["updates-empty"]) {
+  const groups = groupVisibleUpdates(visible);
+  currentUpdateGroups = groups;
+  const isEmpty = groups.size === 0;
+  elements["updates-empty"]?.toggleAttribute("hidden", !isEmpty);
+  if (isEmpty && elements["updates-empty"]) {
+    const hasWatches = state.watches.length > 0;
+    if (elements["updates-empty-title"]) {
+      elements["updates-empty-title"].textContent = hasWatches
+        ? "全部关注漫画均为最新"
+        : "尚未添加关注漫画";
+    }
+    if (elements["updates-empty-desc"]) {
+      elements["updates-empty-desc"].textContent = hasWatches
+        ? "点击右上角「检查更新」，新章节与待洗版内容会按漫画分组显示在这里"
+        : "先在「关注漫画」页签添加漫画前缀，建立基线后即可检查更新";
+    }
+    elements["updates-empty-cta"]?.toggleAttribute("hidden", hasWatches);
     list.append(elements["updates-empty"]);
     return;
-  }
-
-  const groups = new Map();
-  for (const record of sorted) {
-    const key = record.comicName || "未分类";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(record);
   }
 
   for (const comicName of expandedUpdateGroups) {
@@ -1668,7 +1760,11 @@ function renderUpdates() {
     rows.hidden = !expanded;
     rows.setAttribute("role", "region");
     rows.setAttribute("aria-label", `${comicName}章节列表`);
-    for (const record of records) rows.append(renderUpdateRow(record));
+    // 折叠态分组保持空容器（0 个隐藏行），点击展开时再惰性创建章节行 DOM。
+    rows.dataset.rendered = String(expanded);
+    if (expanded) {
+      for (const record of records) rows.append(renderUpdateRow(record));
+    }
     group.append(heading, rows);
     list.append(group);
     groupIndex += 1;
@@ -1762,10 +1858,10 @@ function renderActivity() {
   }
 }
 
-function renderActions() {
-  const actionable = actionableUpdates();
+function renderActions(visible = visibleUpdates()) {
+  const actionable = actionableUpdates(visible);
   const selected = actionable.filter((record) => record.selected);
-  const failed = visibleUpdates().filter((record) => record.status === UPDATE_STATUS.FAILED);
+  const failed = visible.filter((record) => record.status === UPDATE_STATUS.FAILED);
   if (elements["pending-count"]) elements["pending-count"].textContent = actionable.length;
   if (elements["failed-count"]) elements["failed-count"].textContent = failed.length;
   if (elements["tab-pending-count"]) elements["tab-pending-count"].textContent = actionable.length;
@@ -1820,12 +1916,19 @@ function setBusy(value, message = "") {
   if (elements["scan-status"] && message) {
     elements["scan-status"].textContent = `${message} · 侧栏任务进行中`;
   }
+  if (value && message) {
+    // 进入忙碌阶段时同步更新进度带标题，避免残留“尚未开始 / 0 / 20 页”。
+    if (elements["scan-progress-label"]) elements["scan-progress-label"].textContent = message;
+    if (elements["scan-progress-value"]) elements["scan-progress-value"].textContent = "进行中";
+  }
   if (!value && elements["scan-progress"]) {
     setProgressVisual(0, MAX_SCAN_PAGES, "尚未开始", `0 / ${MAX_SCAN_PAGES} 页`);
   }
-  renderActions();
+  const visible = visibleUpdates();
+  renderActions(visible);
   if (!value) {
-    renderUpdates();
+    renderWatches();
+    renderUpdates(visible);
     renderLastScan();
     if (pendingExternalSync) {
       void syncPendingExternalState();
@@ -1842,9 +1945,13 @@ function setScanProgress(current, total, message) {
 
 function setDownloadProgress(index, totalFiles, title, written, totalBytes) {
   const progress = totalBytes > 0 ? Math.round((written / totalBytes) * 100) : null;
+  // 缺少 Content-Length 时不得把当前文件进度画成假 100%，按已完成文件数与进行中偏移展示真实状态。
+  const currentProgress = totalBytes > 0
+    ? written
+    : Math.min(index + (written > 0 ? 0.5 : 0), Math.max(0, totalFiles - 0.05));
   setProgressVisual(
-    totalBytes ? written : index + 1,
-    totalBytes || totalFiles,
+    currentProgress,
+    totalBytes > 0 ? totalBytes : Math.max(1, totalFiles),
     `下载 ${index + 1}/${totalFiles}`,
     progress === null ? formatBytes(written) : `${progress}%`
   );
@@ -1973,16 +2080,6 @@ function setButtonLabel(button, label) {
   else button.textContent = label;
 }
 
-function actionButton(label, action, id, extraClass = "text-button", ariaLabel = label) {
-  const button = textElement("button", label, extraClass);
-  button.type = "button";
-  button.dataset.action = action;
-  button.dataset.id = id;
-  button.setAttribute("aria-label", ariaLabel);
-  button.title = ariaLabel;
-  return button;
-}
-
 function setProgressVisual(current, total, label, valueLabel) {
   const ratio = total > 0 ? Math.max(0, Math.min(1, current / total)) : 0;
   const track = elements["scan-progress"];
@@ -2046,13 +2143,7 @@ function formatDate(value) {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false
-  }).format(date);
+  return DATE_TIME_FORMATTER.format(date);
 }
 
 function formatBytes(bytes) {

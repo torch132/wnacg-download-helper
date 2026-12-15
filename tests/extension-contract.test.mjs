@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.17");
+  assert.equal(manifest.version, "1.5.18");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -93,7 +93,7 @@ test("标签系列页跨页导入且最多扫描 15 页", async () => {
   assert.match(app, /async function importCurrentTagPages/);
   assert.match(app, /seenPageSignatures\.has\(signature\)/);
   assert.match(app, /error instanceof WnacgParseError/);
-  assert.match(app, /await importCurrentTagPages\(\[watch\], \{ includeCurrentPage: true \}\)/);
+  assert.match(app, /await importCurrentTagPages\(\[watch\], \{[^}]*includeCurrentPage: true/);
 });
 
 test("侧栏使用全宽全高响应式布局，不依赖新标签页", async () => {
@@ -150,7 +150,7 @@ test("侧栏以本地 ZIP 核对待下载项，原始进度只做显示折叠", 
 
 test("新增关注导入当前页面，下载选中不重复查重", async () => {
   const app = await read("app.js");
-  assert.match(app, /importCurrentTagPages\(\[watch\], \{ includeCurrentPage: true \}\)/);
+  assert.match(app, /importCurrentTagPages\(\[watch\], \{[^}]*includeCurrentPage: true/);
   const downloadStart = app.indexOf("async function downloadSelected()");
   const downloadEnd = app.indexOf("\nfunction updateKey", downloadStart);
   const downloadBody = app.slice(downloadStart, downloadEnd);
@@ -261,7 +261,7 @@ test("侧栏使用相同的莫兰迪红绿高亮标题标签", async () => {
   assert.match(css, /\.title-token\.is-uncensored\s*\{[^}]*#6a9cbb;/s);
 });
 
-test("更新话数按漫画默认收起并支持点击展开", async () => {
+test("更新话数按漫画默认收起并惰性渲染，清理废弃模板与死代码", async () => {
   const [app, css, html] = await Promise.all([
     read("app.js"),
     read("styles.css"),
@@ -274,11 +274,14 @@ test("更新话数按漫画默认收起并支持点击展开", async () => {
   assert.match(app, /toggle\.setAttribute\("aria-expanded", String\(expanded\)\)/);
   assert.match(app, /toggle\.setAttribute\("aria-controls", rowsId\)/);
   assert.match(app, /rows\.hidden = !expanded;/);
+  assert.match(app, /rows\.dataset\.rendered = String\(expanded\);/);
   assert.match(app, /expandedUpdateGroups\.add\(comicName\)/);
   assert.match(app, /expandedUpdateGroups\.delete\(comicName\)/);
   assert.match(css, /\.update-group-toggle\s*\{[^}]*width:\s*100%;/s);
   assert.match(css, /\.update-group-toggle:focus-visible\s*\{[^}]*outline:/s);
   assert.match(css, /\.update-group-toggle\[aria-expanded="true"\] \.update-group-chevron/s);
-  assert.match(html, /class="update-group-toggle"[^>]*type="button"[^>]*aria-expanded="false"/);
-  assert.match(html, /class="update-group-rows" hidden/);
+  assert.doesNotMatch(html, /<template\b/, "不应再残留未使用的 <template>");
+  assert.doesNotMatch(html, /id="watch-form-error"/, "不应再残留未使用的 #watch-form-error");
+  assert.doesNotMatch(app, /function actionButton\(/, "不应再残留死代码 actionButton");
+  assert.doesNotMatch(css, /\.toast\.is-(?:success|warning|error)/, "不应再残留无用 .toast.is-* 选择器");
 });

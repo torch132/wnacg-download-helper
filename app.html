@@ -200,7 +200,6 @@
                 </button>
                 <button id="watch-cancel-edit" class="button button-secondary" type="button" hidden>取消</button>
               </div>
-              <p id="watch-form-error" class="field-message" role="alert" hidden></p>
             </form>
 
             <div id="watch-list" class="watch-list" aria-live="polite">
@@ -261,8 +260,9 @@
                     <polyline points="20 6 9 17 4 12"></polyline>
                   </svg>
                 </span>
-                <strong>全部关注漫画均为最新</strong>
-                <span>点击右上角「检查更新」，新章节与待洗版内容会按漫画分组显示在这里</span>
+                <strong id="updates-empty-title">全部关注漫画均为最新</strong>
+                <span id="updates-empty-desc">点击右上角「检查更新」，新章节与待洗版内容会按漫画分组显示在这里</span>
+                <button id="updates-empty-cta" class="button button-secondary button-compact" type="button" hidden>前往添加关注</button>
               </div>
             </div>
 
@@ -324,58 +324,5 @@
         </div>
       </form>
     </dialog>
-
-    <template id="watch-item-template">
-      <article class="watch-item">
-        <div class="watch-item-main">
-          <label class="switch" title="启用或停用关注">
-            <input class="watch-enabled" type="checkbox">
-            <span class="switch-track" aria-hidden="true"></span>
-            <span class="sr-only">启用关注</span>
-          </label>
-          <div class="watch-copy">
-            <strong class="watch-title"></strong>
-            <span class="watch-baseline"></span>
-          </div>
-        </div>
-        <div class="item-actions">
-          <button class="icon-button watch-edit" type="button" title="编辑" aria-label="编辑关注项"></button>
-          <button class="icon-button is-danger watch-delete" type="button" title="删除" aria-label="删除关注项"></button>
-        </div>
-      </article>
-    </template>
-
-    <template id="update-group-template">
-      <section class="update-group">
-        <header class="update-group-header">
-          <button class="update-group-toggle" type="button" aria-expanded="false">
-            <span class="update-group-chevron" aria-hidden="true"></span>
-            <span class="update-group-title"></span>
-            <span class="update-group-count"></span>
-          </button>
-        </header>
-        <div class="update-group-rows" hidden></div>
-      </section>
-    </template>
-
-    <template id="update-row-template">
-      <article class="update-row">
-        <label class="row-check">
-          <input class="update-checkbox" type="checkbox">
-          <span class="sr-only">选择章节</span>
-        </label>
-        <div class="update-title-cell">
-          <div class="update-row-top">
-            <strong class="update-title"></strong>
-            <span class="status-pill update-status"></span>
-          </div>
-          <div class="update-row-meta">
-            <span class="update-aid"></span>
-            <time class="update-discovered"></time>
-          </div>
-          <span class="update-error" hidden></span>
-        </div>
-      </article>
-    </template>
   </body>
 </html>

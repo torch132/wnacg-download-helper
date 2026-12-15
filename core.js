@@ -375,6 +375,15 @@ function buildDownloadItem({ sourceAid, downloadAid, title, downloadPageUrl, zip
   };
 }
 
+/**
+ * 剥离合集接口常见的“第N話 ”前缀；若整段标题本身就是“第N話”则保留原文避免清空报错。
+ */
+function stripLeadingEpisodePrefix(value) {
+  const trimmed = String(value ?? "").trim();
+  const stripped = trimmed.replace(/^第\s*\d+\s*話\s*/u, "").trim();
+  return stripped || trimmed;
+}
+
 function parseCollectionRow(row, options) {
   const { sourceAid, baseUrl, allowedHost } = options;
   const infoTag = firstTagWithClass(row, "a", "ch-info");
@@ -385,7 +394,7 @@ function parseCollectionRow(row, options) {
   const rawTitle =
     firstElementTextWithClass(row, "span", "ch-name") ||
     textFromHtml(infoTag ? quotedAttribute(infoTag, "title") : "");
-  const title = rawTitle.replace(/^第\s*\d+\s*話\s*/u, "").trim();
+  const title = stripLeadingEpisodePrefix(rawTitle);
   const href = downloadTag ? quotedAttribute(downloadTag, "href") : null;
   const zipUrl = href ? absoluteUrl(href, baseUrl) : null;
 
@@ -525,9 +534,7 @@ export function parseCollectionChapterPage(
 
   const items = data.list.map((entry) => {
     const downloadAid = String(entry?.id ?? entry?.aid ?? "").trim();
-    const title = String(entry?.name ?? "").trim()
-      .replace(/^第\s*\d+\s*話\s*/u, "")
-      .trim();
+    const title = stripLeadingEpisodePrefix(entry?.name);
     const zipUrl = absoluteUrl(decodeHtmlAttribute(entry?.dl2 || ""), baseUrl);
     if (!downloadAid || !title) {
       throw new WnacgParseError("合集章节分页项目缺少有效的 aid 或标题。");
@@ -861,10 +868,30 @@ function mergeEquivalentChapterUpdates(first, second) {
 
 export function reconcileEquivalentChapterUpdates(records = []) {
   const result = [];
+  // 按 downloadAid 分桶定位等价候选，将归并复杂度从 O(N^2) 降至近似 O(N)，保持原有配对规则与输出顺序。
+  const bucketsByAid = new Map();
   for (const record of records) {
-    const index = result.findIndex((item) => isSameChapterAcrossCollections(item, record));
-    if (index === -1) result.push({ ...record });
-    else result[index] = mergeEquivalentChapterUpdates(result[index], record);
+    const aid = String(record?.downloadAid || record?.aid || "");
+    const bucket = aid ? bucketsByAid.get(aid) : null;
+    let matchIndex = -1;
+    if (bucket) {
+      for (const index of bucket) {
+        if (isSameChapterAcrossCollections(result[index], record)) {
+          matchIndex = index;
+          break;
+        }
+      }
+    }
+    if (matchIndex === -1) {
+      const nextIndex = result.length;
+      result.push({ ...record });
+      if (aid) {
+        if (!bucket) bucketsByAid.set(aid, [nextIndex]);
+        else bucket.push(nextIndex);
+      }
+    } else {
+      result[matchIndex] = mergeEquivalentChapterUpdates(result[matchIndex], record);
+    }
   }
   return result;
 }

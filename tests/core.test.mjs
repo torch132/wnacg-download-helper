@@ -814,3 +814,41 @@ test("resolveDownloadItemsManifest 在已知合集缺少 #ch-wrap 时回退章�
   assert.deepEqual(manifest.items.map((item) => item.recordKey), ["bundle:900:901", "bundle:900:902"]);
   assert.equal(visited.length, 3);
 });
+
+test("仅含“第N話”的合集子话标题不会被清空抛错", () => {
+  const html = `<div id="ch-wrap" data-sid="950" data-total="1" data-limit="30">
+    <div class="ch-row">
+      <a class="ch-info" href="/download-index-aid-951.html?s=950"><span class="ch-name">第1話</span></a>
+      <a class="ch-dl2" href="https://dl1.wn01.download/951.zip">下载</a>
+    </div>
+  </div>`;
+  const fromHtml = core.parseDownloadItemsText(html);
+  assert.equal(fromHtml.items[0].title, "第1話");
+
+  const fromApi = core.parseCollectionChapterPage({
+    code: 0,
+    sid: "950",
+    total: 1,
+    page: 1,
+    limit: 30,
+    list: [{ id: "952", name: "第2話", dl2: "https://dl1.wn01.download/952.zip" }],
+  }, { sourceAid: "950" });
+  assert.equal(fromApi.items[0].title, "第2話");
+});
+
+test("reconcileEquivalentChapterUpdates 使用 Map 分桶后与复杂归并规则保持严格等价", () => {
+  const records = [
+    { aid: "1", recordKey: "album:1", watchId: "w1", comicName: "", title: "无名漫画 1話", status: "downloaded" },
+    { aid: "1", downloadAid: "1", sourceAid: "90", recordKey: "bundle:90:1", watchId: "w1", comicName: "", title: "无名漫画 1話", status: "pending", selected: true },
+    { aid: "2", downloadAid: "2", sourceAid: "91", recordKey: "bundle:91:2", comicName: "双合集", title: "双合集 2話", status: "pending", selected: true },
+    { aid: "2", downloadAid: "2", sourceAid: "92", recordKey: "bundle:92:2", comicName: "双合集", title: "双合集 2話", status: "failed", selected: true },
+    { aid: "2", recordKey: "album:2", comicName: "双合集", title: "双合集 2話", status: "downloaded" },
+  ];
+  const merged = core.reconcileEquivalentChapterUpdates(records);
+  assert.equal(merged.length, 3, "缺 comicName 同 watchId 应归并，双合集各自独立但首个合集与 album 归并");
+  assert.equal(merged[0].recordKey, "bundle:90:1");
+  assert.equal(merged[0].status, "downloaded");
+  assert.equal(merged[1].recordKey, "bundle:91:2");
+  assert.equal(merged[1].status, "downloaded");
+  assert.equal(merged[2].recordKey, "bundle:92:2");
+});

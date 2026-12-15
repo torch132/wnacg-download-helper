@@ -1750,18 +1750,15 @@ input[type="checkbox"]:disabled {
   background: var(--accent);
 }
 
-.toast.toast-success::before,
-.toast.is-success::before {
+.toast.toast-success::before {
   background: var(--success);
 }
 
-.toast.toast-warning::before,
-.toast.is-warning::before {
+.toast.toast-warning::before {
   background: var(--warning);
 }
 
-.toast.toast-error::before,
-.toast.is-error::before {
+.toast.toast-error::before {
   background: var(--danger);
 }
 

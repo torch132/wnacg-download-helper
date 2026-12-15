@@ -454,6 +454,9 @@ test("侧栏在陈旧勾选触发前后台已完成下载时，不覆盖后台�
     }
   });
   try {
+    // 默认折叠，先点击组头展开后再勾选
+    const toggle = env.id("updates-list").querySelector(".update-group-toggle");
+    env.id("updates-list").fire("click", { target: toggle });
     const checkbox = env.id("updates-list").querySelector(".update-checkbox");
     // 后台抢先写为 downloaded（假设还未触发或正并发）
     await env.externalWrite((latest) => {
@@ -497,7 +500,9 @@ test("等价章节组同步取消勾选、忽略不复活，且 bundle 为 downl
     }
   });
   try {
-    // 2a: 取消勾选投影行，两条等价记录同步 selected=false
+    // 2a: 默认折叠，先展开分组再取消勾选投影行，两条等价记录同步 selected=false
+    const toggle = env.id("updates-list").querySelector(".update-group-toggle");
+    env.id("updates-list").fire("click", { target: toggle });
     const checkbox = env.id("updates-list").querySelector(".update-checkbox");
     assert.equal(checkbox.dataset.recordKey, "bundle:390062:388404");
     checkbox.checked = false;
@@ -907,4 +912,122 @@ test("readCurrentPageSnapshot 放行主页、/albums 前缀与 /search/ 页面",
   assert.equal(runSnapshot("/albums-index-cate-20.html").albums[0].aid, "9001");
   assert.equal(runSnapshot("/search/?q=test").albums[0].aid, "9001");
   assert.equal(runSnapshot("/users-login.html"), null);
+});
+
+test("默认折叠分组惰性渲染 0 行，全选不重建折叠隐藏行，展开后复选框状态准确", async () => {
+  const chapters = Array.from({ length: 120 }, (_, i) => makeChapter(String(400 + i)));
+  const env = await createSidePanelEnv({
+    initial: { updates: chapters }
+  });
+  try {
+    const list = env.id("updates-list");
+    const groupToggleBefore = list.querySelector(".update-group-toggle");
+    const rowsContainer = list.querySelector(".update-group-rows");
+    assert.equal(rowsContainer.hidden, true);
+    assert.equal(list.querySelectorAll(".update-row").length, 0, "折叠分组初始不得创建任何隐藏行节点");
+
+    // 切换全选为取消勾选：不重建组头节点、不创建任何折叠隐藏行
+    const selectAll = env.id("select-all-updates");
+    selectAll.checked = false;
+    selectAll.fire("change");
+    await env.flush();
+
+    assert.equal(list.querySelector(".update-group-toggle"), groupToggleBefore, "全选不得重建组头节点导致焦点丢失");
+    assert.equal(list.querySelectorAll(".update-row").length, 0, "全选切换后折叠分组仍应为 0 行");
+    assert.equal(env.id("selection-count").textContent, "已选 0 / 120");
+
+    // 点击展开后才惰性渲染 120 行，且所有复选框反映最新未勾选状态
+    list.fire("click", { target: groupToggleBefore });
+    const rowsAfterExpand = list.querySelectorAll(".update-row");
+    assert.equal(rowsAfterExpand.length, 120);
+    assert.ok(list.querySelectorAll(".update-checkbox").every((cb) => cb.checked === false));
+
+    // 已展开状态下再次全选：直接同步已有复选框而不替换行节点
+    selectAll.checked = true;
+    selectAll.fire("change");
+    await env.flush();
+    assert.deepEqual(list.querySelectorAll(".update-row"), rowsAfterExpand, "全选应原地更新已展开行复选框");
+    assert.ok(list.querySelectorAll(".update-checkbox").every((cb) => cb.checked === true));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("0 关注启动自动切至关注视图，且双目录均已授权时抽屉保持收起无闪烁", async () => {
+  const libRoot = makeRootDir("漫画库");
+  const env = await createSidePanelEnv({ library: libRoot });
+  try {
+    assert.equal(globalThis.document.body.dataset.activeView, "watches");
+    assert.equal(globalThis.document.body.dataset.dirOpen, "false");
+    assert.equal(env.id("directory-drawer").hidden, true);
+    assert.equal(env.id("updates-empty-cta").hidden, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("handleWatchSubmit 抓页中途报错时不污染内存 watches，无长度下载不画假 100% 进度", async () => {
+  const tagUrl = `${SITE}/albums-index-tag-test.html`;
+  const snapshot = {
+    url: tagUrl,
+    title: "标签页",
+    albums: [{ aid: "5001", title: "测试新漫 1話", url: `${SITE}/photos-index-aid-5001.html`, isCollection: false }]
+  };
+  let failPage2 = true;
+  const env = await createSidePanelEnv({
+    snapshot,
+    library: makeRootDir("漫画库"),
+    mockFetch: async (url) => {
+      if (url.includes("download-index-aid-5001")) {
+        return new Response(`<title>测试新漫 1話.zip</title><a class="ads" href="${DL_HOST}/5001.zip">dl</a>`);
+      }
+      if (failPage2) return new Response("boom", { status: 503 });
+      return new Response("<html></html>");
+    }
+  });
+  try {
+    env.id("watch-prefix-input").value = "测试新漫";
+    await env.id("watch-form").fire("submit");
+    await env.flush();
+    assert.equal(env.state().watches.length, 0, "中途失败时不得写入关注项");
+    assert.equal(env.state().updates.length, 0, "中途失败时不得半提交候选记录");
+
+    // 恢复网络后重试同一前缀，不应误报“该标题前缀已在关注列表中”
+    failPage2 = false;
+    await env.id("watch-form").fire("submit");
+    await env.flush();
+    assert.equal(env.state().watches.length, 1);
+  } finally {
+    env.cleanup();
+  }
+
+  // 无 Content-Length 下载单文件时，写入中进度条不得达到 100%
+  const progressWidths = [];
+  let releaseSecondChunk;
+  const envDl = await createSidePanelEnv({
+    initial: { updates: [makeChapter("810", { status: "pending", selected: true })] },
+    mockFetch: async () => {
+      const stream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(VALID_ZIP.subarray(0, 10));
+          await new Promise((resolve) => { releaseSecondChunk = resolve; });
+          controller.enqueue(VALID_ZIP.subarray(10));
+          controller.close();
+        }
+      });
+      return new Response(stream, { headers: { "content-type": "application/zip" } });
+    }
+  });
+  try {
+    const dlPromise = envDl.id("download-selected-btn").fire("click");
+    for (let i = 0; i < 50 && !releaseSecondChunk; i += 1) await setImmediate();
+    progressWidths.push(envDl.id("scan-progress-bar").style.width);
+    assert.notEqual(progressWidths[0], "100%", "无 Content-Length 时下载中途绝不能画成假 100%");
+    releaseSecondChunk();
+    await dlPromise;
+    await envDl.flush();
+    assert.equal(envDl.state().updates[0].status, "downloaded");
+  } finally {
+    envDl.cleanup();
+  }
 });
