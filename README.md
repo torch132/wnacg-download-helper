@@ -2,6 +2,41 @@
 
 一个本地使用的 Chrome Manifest V3 扩展，用于手动检查 wnACG“韩漫 / 汉化”栏目的指定漫画更新，并将确认后的 ZIP 保存到用户授权目录。
 
+## 界面预览
+
+界面采用 **Ink & Paper**（浅色，暖纸面与深墨色，主强调青绿 `#0f766e`）与 **Charcoal Ink**（深色，炭黑层级，主强调青绿 `#2dd4bf`）自动亮暗双主题，随浏览器或系统外观自动切换。
+
+### 侧栏主视图（浅色 / 深色双主题）
+
+380px Chrome 原生 Side Panel 浅色 Ink & Paper 与深色 Charcoal Ink 并排展示，包含按漫画分组折叠的更新队列、“有更新”标识与底部常驻批量操作栏：
+
+![侧栏主视图（浅色 Ink & Paper 与深色 Charcoal Ink）](docs/images/preview-main-themes.png)
+
+### 多状态交互与抽屉视图
+
+展示关注漫画管理、目录授权抽屉与实时扫描进度条、活动时间线与确认弹窗，以及深色模式下的空队列状态：
+
+![侧栏多状态交互与抽屉视图](docs/images/preview-states.png)
+
+### wnACG 页面卡片注入效果
+
+在 wnACG 列表页与主页卡片中注入一键下载四态图标（待下载 / 下载中 / 已完成 / 失败）、不断行莫兰迪标签高亮（`[中国翻訳]`、`[DL版]`、`[無修正]`）与轻提示 Toast：
+
+![wnACG 页面卡片注入效果](docs/images/preview-content-ui.png)
+
+### 宽屏双栏工作台
+
+在 860px 宽屏视图下自动切换为双栏工作台布局，兼顾关注列表管理与大批量更新队列勾选：
+
+![860px 宽屏双栏工作台实拍](docs/images/preview-wide-workbench.png)
+
+<details>
+<summary>展开查看：380px 侧栏 UI 改造前后对比</summary>
+
+![380px 侧栏 UI 改造前后对比](docs/images/preview-before-after.png)
+
+</details>
+
 ## 安装
 
 需要 Chrome 116 或更高版本。
