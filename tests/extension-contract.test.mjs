@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.16");
+  assert.equal(manifest.version, "1.5.17");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -104,7 +104,7 @@ test("侧栏使用全宽全高响应式布局，不依赖新标签页", async ()
   assert.doesNotMatch(css, /min-width:\s*760px/);
   assert.match(css, /@media \(max-width:\s*650px\)/);
   assert.match(css, /@media \(max-width:\s*400px\)/);
-  assert.match(css, /#download-selected-btn\s*\{[^}]*grid-column:\s*1 \/ -1;/s);
+  assert.match(css, /\.updates-dock\s*\{[^}]*position:\s*sticky;/s);
   assert.match(background, /chrome\.sidePanel\.setPanelBehavior\(\{ openPanelOnActionClick: true \}\)/);
   const files = await Promise.allSettled([read("service-worker.js")]);
   assert.equal(files[0].status, "rejected");
@@ -169,24 +169,26 @@ test("无修正版替换仅由侧栏触发，并在删除失败时显示警告",
   assert.doesNotMatch(background, /writeZipReplacingArchive|removeLocalArchive/);
 });
 
-test("界面使用 Catppuccin Latte 和 Mocha 自动亮暗主题", async () => {
+test("界面使用 Ink & Paper 与 Charcoal Ink 自动亮暗主题", async () => {
   const [css, contentCss] = await Promise.all([
     read("styles.css"),
     read("content-script.css"),
   ]);
-  assert.match(css, /--surface:\s*#eff1f5;/);
-  assert.match(css, /--ink:\s*#4c4f69;/);
+  assert.match(css, /--bg-canvas:\s*#f5f5f2;/);
+  assert.match(css, /--bg-surface:\s*#ffffff;/);
+  assert.match(css, /--text-primary:\s*#18181b;/);
+  assert.match(css, /--accent:\s*#0f766e;/);
   assert.match(
     css,
-    /@media \(prefers-color-scheme: dark\)[\s\S]*color-scheme:\s*dark;[\s\S]*--surface:\s*#1e1e2e;[\s\S]*--ink:\s*#cdd6f4;/,
+    /@media \(prefers-color-scheme: dark\)[\s\S]*color-scheme:\s*dark;[\s\S]*--bg-canvas:\s*#111214;[\s\S]*--bg-surface:\s*#18191c;[\s\S]*--text-primary:\s*#f4f4f5;[\s\S]*--accent:\s*#2dd4bf;/,
   );
-  assert.match(contentCss, /--wnacg-helper-primary:\s*#8839ef;/);
+  assert.match(contentCss, /--wnacg-helper-accent:\s*#0f766e;/);
   assert.match(
     contentCss,
-    /@media \(prefers-color-scheme: dark\)[\s\S]*--wnacg-helper-primary:\s*#cba6f7;/,
+    /@media \(prefers-color-scheme: dark\)[\s\S]*--wnacg-helper-accent:\s*#5eead4;/,
   );
-  assert.doesNotMatch(css, /#18211d|#edf0ed|#1f5140|#d1782c/iu);
-  assert.doesNotMatch(contentCss, /#b95f1f|#d1782c|#26332d/iu);
+  assert.doesNotMatch(css, /#8839ef|#cba6f7|#18211d|#edf0ed|#1f5140|#d1782c/iu);
+  assert.doesNotMatch(contentCss, /#8839ef|#cba6f7|#b95f1f|#d1782c|#26332d/iu);
 });
 
 test("所有静态 DOM id 唯一", async () => {

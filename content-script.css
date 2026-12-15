@@ -1,33 +1,51 @@
 :where(.wnacg-helper-download, #wnacg-helper-toast-region) {
-  --wnacg-helper-primary: #8839ef;
-  --wnacg-helper-hover: #1e66f5;
-  --wnacg-helper-success: #40a02b;
-  --wnacg-helper-danger: #d20f39;
-  --wnacg-helper-on-solid: #eff1f5;
-  --wnacg-helper-on-status: #11111b;
-  --wnacg-helper-toast-bg: #4c4f69;
-  --wnacg-helper-toast-text: #eff1f5;
-  --wnacg-helper-focus: color-mix(in srgb, #8839ef 40%, transparent);
-  --wnacg-helper-shadow: rgba(76, 79, 105, 0.28);
+  --wnacg-helper-accent: #0f766e;
+  --wnacg-helper-accent-bg: rgba(15, 118, 110, 0.12);
+  --wnacg-helper-accent-border: rgba(15, 118, 110, 0.28);
+  --wnacg-helper-accent-hover-bg: rgba(15, 118, 110, 0.20);
+  --wnacg-helper-info: #0369a1;
+  --wnacg-helper-info-bg: rgba(3, 105, 161, 0.12);
+  --wnacg-helper-info-border: rgba(3, 105, 161, 0.28);
+  --wnacg-helper-success: #15803d;
+  --wnacg-helper-success-bg: rgba(21, 128, 61, 0.13);
+  --wnacg-helper-success-border: rgba(21, 128, 61, 0.30);
+  --wnacg-helper-danger: #be123c;
+  --wnacg-helper-danger-bg: rgba(190, 18, 60, 0.12);
+  --wnacg-helper-danger-border: rgba(190, 18, 60, 0.30);
+  --wnacg-helper-toast-bg: rgba(24, 24, 27, 0.94);
+  --wnacg-helper-toast-text: #fafafa;
+  --wnacg-helper-toast-border: rgba(255, 255, 255, 0.12);
+  --wnacg-helper-focus: rgba(15, 118, 110, 0.36);
+  --wnacg-helper-shadow: rgba(24, 24, 27, 0.22);
 }
 
 @media (prefers-color-scheme: dark) {
   :where(.wnacg-helper-download, #wnacg-helper-toast-region) {
-    --wnacg-helper-primary: #cba6f7;
-    --wnacg-helper-hover: #89b4fa;
-    --wnacg-helper-success: #a6e3a1;
-    --wnacg-helper-danger: #f38ba8;
-    --wnacg-helper-on-solid: #11111b;
-    --wnacg-helper-toast-bg: #313244;
-    --wnacg-helper-toast-text: #cdd6f4;
-    --wnacg-helper-focus: color-mix(in srgb, #cba6f7 45%, transparent);
-    --wnacg-helper-shadow: rgba(0, 0, 0, 0.42);
+    --wnacg-helper-accent: #5eead4;
+    --wnacg-helper-accent-bg: rgba(15, 118, 110, 0.26);
+    --wnacg-helper-accent-border: rgba(45, 212, 191, 0.36);
+    --wnacg-helper-accent-hover-bg: rgba(15, 118, 110, 0.40);
+    --wnacg-helper-info: #7dd3fc;
+    --wnacg-helper-info-bg: rgba(3, 105, 161, 0.28);
+    --wnacg-helper-info-border: rgba(56, 189, 248, 0.42);
+    --wnacg-helper-success: #86efac;
+    --wnacg-helper-success-bg: rgba(21, 128, 61, 0.28);
+    --wnacg-helper-success-border: rgba(74, 222, 128, 0.40);
+    --wnacg-helper-danger: #fda4af;
+    --wnacg-helper-danger-bg: rgba(190, 18, 60, 0.30);
+    --wnacg-helper-danger-border: rgba(251, 113, 133, 0.45);
+    --wnacg-helper-toast-bg: rgba(24, 25, 28, 0.95);
+    --wnacg-helper-toast-text: #f4f4f5;
+    --wnacg-helper-toast-border: rgba(255, 255, 255, 0.12);
+    --wnacg-helper-focus: rgba(45, 212, 191, 0.42);
+    --wnacg-helper-shadow: rgba(0, 0, 0, 0.46);
   }
 }
 
 .wnacg-helper-download {
+  all: unset;
   box-sizing: border-box;
-  width: 24px;
+  width: 26px;
   height: 24px;
   display: inline-flex;
   align-items: center;
@@ -35,20 +53,76 @@
   margin: -2px 0 -4px 6px;
   padding: 0;
   vertical-align: middle;
-  border: 1px solid var(--wnacg-helper-primary);
-  border-radius: 5px;
-  background: var(--wnacg-helper-primary);
-  color: var(--wnacg-helper-on-solid);
+  border: 1px solid var(--wnacg-helper-accent-border);
+  border-radius: 6px;
+  background: var(--wnacg-helper-accent-bg);
+  color: var(--wnacg-helper-accent);
   cursor: pointer;
+  line-height: 1;
   box-shadow: 0 1px 2px var(--wnacg-helper-shadow);
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.wnacg-helper-download:hover:not(:disabled) {
+  background: var(--wnacg-helper-accent-hover-bg);
+  transform: translateY(-0.5px);
+}
+
+.wnacg-helper-download:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.wnacg-helper-download:focus-visible {
+  outline: 2.5px solid var(--wnacg-helper-focus);
+  outline-offset: 2px;
+}
+
+.wnacg-helper-download svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.wnacg-helper-download[data-state="downloading"] {
+  border-color: var(--wnacg-helper-info-border);
+  background: var(--wnacg-helper-info-bg);
+  color: var(--wnacg-helper-info);
+  cursor: progress;
+}
+
+.wnacg-helper-download[data-state="downloading"] svg {
+  animation: wnacg-helper-spin 900ms linear infinite;
+}
+
+.wnacg-helper-download[data-state="complete"] {
+  border-color: var(--wnacg-helper-success-border);
+  background: var(--wnacg-helper-success-bg);
+  color: var(--wnacg-helper-success);
+}
+
+.wnacg-helper-download[data-state="error"] {
+  border-color: var(--wnacg-helper-danger-border);
+  background: var(--wnacg-helper-danger-bg);
+  color: var(--wnacg-helper-danger);
 }
 
 .wnacg-helper-title-token {
-  padding: 0 0.18em;
-  border-radius: 3px;
+  display: inline-block;
+  margin: 1px 3px 1px 1px;
+  padding: 0 5px;
+  border-radius: 4px;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
   font-weight: 700;
+  line-height: 1.48;
+  white-space: nowrap;
+  vertical-align: 0.5px;
 }
 
 .wnacg-helper-title-token.is-translation {
@@ -66,48 +140,8 @@
   color: #142b38;
 }
 
-.wnacg-helper-download:hover:not(:disabled) {
-  background: var(--wnacg-helper-hover);
-}
-
-.wnacg-helper-download:focus-visible {
-  outline: 3px solid var(--wnacg-helper-focus);
-  outline-offset: 2px;
-}
-
-.wnacg-helper-download svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  pointer-events: none;
-}
-
-.wnacg-helper-download[data-state="downloading"] {
-  cursor: progress;
-  opacity: 0.7;
-}
-
-.wnacg-helper-download[data-state="downloading"] svg {
-  animation: wnacg-helper-pulse 900ms ease-in-out infinite alternate;
-}
-
-.wnacg-helper-download[data-state="complete"] {
-  border-color: var(--wnacg-helper-success);
-  background: var(--wnacg-helper-success);
-  color: var(--wnacg-helper-on-status);
-}
-
-.wnacg-helper-download[data-state="error"] {
-  border-color: var(--wnacg-helper-danger);
-  background: var(--wnacg-helper-danger);
-  color: var(--wnacg-helper-on-status);
-}
-
 #wnacg-helper-toast-region {
+  all: initial;
   position: fixed;
   right: 18px;
   bottom: 18px;
@@ -116,27 +150,49 @@
   gap: 8px;
   max-width: min(360px, calc(100vw - 36px));
   pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
 }
 
 .wnacg-helper-toast {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 9px;
   padding: 10px 13px;
-  border-left: 4px solid var(--wnacg-helper-primary);
-  border-radius: 6px;
+  border: 1px solid var(--wnacg-helper-toast-border);
+  border-radius: 9px;
   background: var(--wnacg-helper-toast-bg);
   color: var(--wnacg-helper-toast-text);
-  font: 600 13px/1.45 system-ui, sans-serif;
-  box-shadow: 0 8px 24px var(--wnacg-helper-shadow);
+  font: 550 12.5px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+  box-shadow: 0 12px 28px -6px var(--wnacg-helper-shadow);
+  backdrop-filter: blur(8px);
 }
 
-.wnacg-helper-toast.is-success {
-  border-left-color: var(--wnacg-helper-success);
+.wnacg-helper-toast::before {
+  content: "";
+  width: 3px;
+  min-height: 16px;
+  align-self: stretch;
+  flex: 0 0 3px;
+  border-radius: 99px;
+  background: var(--wnacg-helper-accent);
 }
 
-.wnacg-helper-toast.is-error {
-  border-left-color: var(--wnacg-helper-danger);
+.wnacg-helper-toast.is-success::before {
+  background: var(--wnacg-helper-success);
 }
 
-@keyframes wnacg-helper-pulse {
-  from { transform: translateY(-1px); opacity: 0.55; }
-  to { transform: translateY(1px); opacity: 1; }
+.wnacg-helper-toast.is-error::before {
+  background: var(--wnacg-helper-danger);
+}
+
+@keyframes wnacg-helper-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wnacg-helper-download[data-state="downloading"] svg {
+    animation: none;
+  }
 }

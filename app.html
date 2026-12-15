@@ -8,86 +8,179 @@
     <link rel="stylesheet" href="styles.css">
     <script type="module" src="app.js"></script>
   </head>
-  <body>
+  <body data-active-view="updates" data-dir-open="false">
     <div class="app-shell">
       <header class="app-header">
         <div class="brand-block">
-          <div class="brand-mark" aria-hidden="true">W</div>
-          <div>
-            <p class="eyebrow">WNACG TOOLKIT</p>
-            <h1>漫画更新管理器</h1>
+          <div class="brand-mark" aria-hidden="true">
+            <img src="icons/icon-48.png" alt="" width="28" height="28">
+          </div>
+          <div class="brand-copy">
+            <h1>wnACG 更新助手</h1>
+            <p id="scan-status" class="scan-status" role="status" aria-live="polite">等待检查</p>
           </div>
         </div>
 
+        <div class="header-actions">
+          <button id="scan-btn" class="button button-primary" type="button">
+            <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <polyline points="21 3 21 9 15 9"></polyline>
+            </svg>
+            <span id="scan-btn-label" class="button-label">检查更新</span>
+          </button>
+          <button
+            id="toggle-directories-btn"
+            class="icon-trigger"
+            type="button"
+            aria-expanded="false"
+            aria-controls="directory-drawer"
+            title="目录与权限设置"
+            aria-label="目录与权限设置"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+            </svg>
+            <span id="directories-health-dot" class="corner-dot" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <div id="directory-strip" class="directory-strip" aria-label="目录状态概览">
+        <button class="dir-pill" type="button" data-dir-toggle="library" title="展开本地漫画库设置">
+          <span id="library-pill-dot" class="status-dot is-offline" aria-hidden="true"></span>
+          <span class="dir-pill-copy">
+            <span class="dir-pill-label">
+              <span>本地漫画库</span>
+              <span id="library-pill-status" class="dir-pill-count">尚未授权</span>
+            </span>
+            <span id="library-pill-name" class="dir-pill-val">未选择目录</span>
+          </span>
+        </button>
+
+        <button class="dir-pill" type="button" data-dir-toggle="save" title="展开保存目录设置">
+          <span id="directory-pill-dot" class="status-dot is-offline" aria-hidden="true"></span>
+          <span class="dir-pill-copy">
+            <span class="dir-pill-label">
+              <span>保存目录</span>
+              <span id="directory-pill-status" class="dir-pill-count">尚未授权</span>
+            </span>
+            <span id="directory-pill-name" class="dir-pill-val">未选择目录</span>
+          </span>
+        </button>
+      </div>
+
+      <section id="directory-drawer" class="directory-drawer" aria-label="目录与权限管理" hidden>
         <div class="directory-controls">
-          <div class="directory-control" aria-labelledby="library-label">
-            <span id="library-label" class="control-label">本地漫画库 · 查重</span>
-            <div class="directory-summary">
-              <span id="library-indicator" class="status-dot is-offline" aria-hidden="true"></span>
-              <span id="library-status" class="directory-status" role="status">尚未授权</span>
+          <div id="library-control-card" class="directory-control" aria-labelledby="library-label">
+            <div class="directory-control-info">
+              <div class="directory-control-top">
+                <span id="library-indicator" class="status-dot is-offline" aria-hidden="true"></span>
+                <span id="library-label" class="control-label">本地漫画库 · 查重</span>
+                <span id="library-status" class="directory-status" role="status">尚未授权</span>
+              </div>
               <span id="library-name" class="directory-path" title="请选择包含漫画名子目录的根目录">未选择目录</span>
             </div>
-            <button id="choose-library-btn" class="button button-secondary" type="button" title="选择包含漫画名子目录的根目录，例如 Downloads">
+            <button
+              id="choose-library-btn"
+              class="button button-secondary button-compact"
+              type="button"
+              title="选择包含漫画名子目录的根目录，例如 Downloads"
+            >
               选择漫画库
             </button>
           </div>
-          <div class="directory-control" aria-labelledby="directory-label">
-            <span id="directory-label" class="control-label">保存目录</span>
-            <div class="directory-summary">
-              <span id="directory-indicator" class="status-dot is-offline" aria-hidden="true"></span>
-              <span id="directory-status" class="directory-status" role="status">尚未授权</span>
+
+          <div id="directory-control-card" class="directory-control" aria-labelledby="directory-label">
+            <div class="directory-control-info">
+              <div class="directory-control-top">
+                <span id="directory-indicator" class="status-dot is-offline" aria-hidden="true"></span>
+                <span id="directory-label" class="control-label">保存目录</span>
+                <span id="directory-status" class="directory-status" role="status">尚未授权</span>
+              </div>
               <span id="directory-name" class="directory-path" title="未选择目录">未选择目录</span>
             </div>
-            <button id="choose-directory-btn" class="button button-secondary" type="button">
-              <span class="button-icon" aria-hidden="true">⌁</span>
+            <button id="choose-directory-btn" class="button button-secondary button-compact" type="button">
               选择目录
             </button>
           </div>
         </div>
-      </header>
+      </section>
 
-      <main>
-        <section class="command-band" aria-labelledby="scan-heading">
-          <div class="command-copy">
-            <p class="section-kicker">手动检查</p>
-            <h2 id="scan-heading">韩漫 · 汉化</h2>
-            <p id="scan-status" class="muted" role="status" aria-live="polite">等待检查</p>
-          </div>
-          <div class="scan-progress-wrap">
-            <div class="progress-meta">
-              <span id="scan-progress-label">尚未开始</span>
-              <span id="scan-progress-value">0 / 20 页</span>
-            </div>
-            <div
-              id="scan-progress"
-              class="progress-track"
-              role="progressbar"
-              aria-label="检查进度"
-              aria-valuemin="0"
-              aria-valuemax="20"
-              aria-valuenow="0"
-            >
-              <span id="scan-progress-bar" class="progress-bar" style="width: 0%"></span>
-            </div>
-          </div>
-          <button id="scan-btn" class="button button-primary button-large" type="button">
-            <span class="button-icon" aria-hidden="true">↻</span>
-            检查更新
+      <section class="command-band" aria-labelledby="scan-heading">
+        <div class="command-head">
+          <span class="command-title-group">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <h2 id="scan-heading" class="sr-only">韩漫 · 汉化</h2>
+            <span id="scan-progress-label" class="progress-label">尚未开始</span>
+          </span>
+          <span id="scan-progress-value" class="progress-value">0 / 20 页</span>
+        </div>
+        <div
+          id="scan-progress"
+          class="progress-track"
+          role="progressbar"
+          aria-label="检查进度"
+          aria-valuemin="0"
+          aria-valuemax="20"
+          aria-valuenow="0"
+        >
+          <span id="scan-progress-bar" class="progress-bar" style="width: 0%"></span>
+        </div>
+      </section>
+
+      <div class="view-tabs-wrap">
+        <nav class="view-tabs" role="tablist" aria-label="侧栏视图">
+          <button
+            class="view-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            data-view-tab="updates"
+          >
+            <span>更新队列</span>
+            <span id="tab-pending-count" class="tab-count">0</span>
+            <span id="tab-failed-pip" class="tab-err-pip" aria-hidden="true" hidden></span>
           </button>
-        </section>
+          <button
+            class="view-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-view-tab="watches"
+          >
+            <span>关注漫画</span>
+            <span id="watch-count" class="tab-count">0</span>
+          </button>
+          <button
+            class="view-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-view-tab="activity"
+          >
+            <span>活动记录</span>
+          </button>
+        </nav>
+      </div>
 
+      <main class="app-main">
         <div class="workspace-grid">
-          <section class="workspace-section watch-section" aria-labelledby="watch-heading">
-            <div class="section-header">
-              <div>
-                <p class="section-kicker">WATCHLIST</p>
-                <h2 id="watch-heading">关注漫画</h2>
-              </div>
-              <span id="watch-count" class="count-badge">0</span>
+          <section
+            class="workspace-section watch-section"
+            data-view-panel="watches"
+            aria-labelledby="watch-heading"
+          >
+            <div class="section-header watch-header">
+              <h2 id="watch-heading">关注漫画</h2>
+              <span class="section-hint">匹配当前页 &amp; 韩漫栏目</span>
             </div>
 
             <form id="watch-form" class="watch-form">
-              <label for="watch-prefix-input">漫画标题前缀</label>
+              <div class="watch-form-head">
+                <label for="watch-prefix-input">添加关注前缀</label>
+                <span id="watch-form-hint" class="watch-form-hint">匹配当前页 &amp; 韩漫栏目</span>
+              </div>
               <div class="input-action-row">
                 <input
                   id="watch-prefix-input"
@@ -95,12 +188,15 @@
                   type="text"
                   autocomplete="off"
                   maxlength="180"
-                  placeholder="输入完整漫画名前缀"
+                  placeholder="输入完整漫画名前缀…"
                   required
                 >
                 <button id="watch-submit-btn" class="button button-dark" type="submit">
-                  <span class="button-icon" aria-hidden="true">＋</span>
-                  添加
+                  <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
+                  </svg>
+                  <span class="button-label">添加</span>
                 </button>
                 <button id="watch-cancel-edit" class="button button-secondary" type="button" hidden>取消</button>
               </div>
@@ -109,75 +205,100 @@
 
             <div id="watch-list" class="watch-list" aria-live="polite">
               <div id="watch-empty" class="empty-state">
-                <span class="empty-icon" aria-hidden="true">◎</span>
-                <strong>暂无关注项</strong>
-                <span>添加标题前缀后即可建立更新基线</span>
+                <span class="empty-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+                  </svg>
+                </span>
+                <strong>暂无关注漫画</strong>
+                <span>输入标题前缀后，即可建立更新基线并导入当前页缺失章节</span>
               </div>
             </div>
           </section>
 
-          <section class="workspace-section updates-section" aria-labelledby="updates-heading">
+          <section
+            class="workspace-section updates-section"
+            data-view-panel="updates"
+            aria-labelledby="updates-heading"
+          >
             <div class="section-header updates-header">
-              <div>
-                <p class="section-kicker">UPDATE QUEUE</p>
-                <h2 id="updates-heading">更新队列</h2>
-              </div>
-              <div class="summary-chips" aria-label="更新统计">
-                <span class="summary-chip"><b id="pending-count">0</b> 待处理</span>
-                <span class="summary-chip is-error"><b id="failed-count">0</b> 失败</span>
-              </div>
+              <h2 id="updates-heading">更新队列</h2>
+              <span class="section-hint">按漫画分组 · 默认折叠</span>
             </div>
 
             <div class="batch-toolbar" aria-label="批量操作">
-              <label class="checkbox-label" for="select-all-updates">
-                <input id="select-all-updates" type="checkbox">
-                <span>全选</span>
-              </label>
-              <span id="selection-count" class="selection-count">已选 0 项</span>
+              <div class="batch-select-group">
+                <label class="checkbox-label" for="select-all-updates">
+                  <input id="select-all-updates" type="checkbox">
+                  <span>全选</span>
+                </label>
+                <span id="selection-count" class="selection-count">已选 0 项</span>
+              </div>
               <div class="batch-actions">
-                <button id="retry-failed-btn" class="button button-ghost" type="button" disabled>
-                  <span class="button-icon" aria-hidden="true">↺</span>
-                  重试失败
+                <button id="retry-failed-btn" class="button button-ghost button-compact" type="button" disabled>
+                  <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                    <polyline points="3 3 3 8 8 8"></polyline>
+                  </svg>
+                  <span id="retry-failed-label" class="button-label">重试失败</span>
                 </button>
-                <button id="ignore-selected-btn" class="button button-ghost" type="button" disabled>
-                  <span class="button-icon" aria-hidden="true">×</span>
-                  忽略
-                </button>
-                <button id="download-selected-btn" class="button button-accent" type="button" disabled>
-                  <span class="button-icon" aria-hidden="true">↓</span>
-                  下载选中项
+                <button id="ignore-selected-btn" class="button button-ghost button-compact" type="button" disabled>
+                  <span class="button-label">忽略</span>
                 </button>
               </div>
             </div>
 
             <div class="update-column-headings" aria-hidden="true">
-              <span>章节</span>
-              <span>AID</span>
-              <span>发现时间</span>
+              <span>章节与标签</span>
               <span>状态</span>
             </div>
 
             <div id="updates-list" class="updates-list" aria-live="polite">
               <div id="updates-empty" class="empty-state empty-state-wide">
-                <span class="empty-icon" aria-hidden="true">✓</span>
-                <strong>更新队列为空</strong>
-                <span>完成检查后，新章节会显示在这里</span>
+                <span class="empty-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24">
+                    <polyline points="20 6 9 17 4 12"></polyline>
+                  </svg>
+                </span>
+                <strong>全部关注漫画均为最新</strong>
+                <span>点击右上角「检查更新」，新章节与待洗版内容会按漫画分组显示在这里</span>
               </div>
             </div>
+
+            <footer class="updates-dock" aria-label="下载汇总">
+              <div class="dock-summary" aria-label="更新统计">
+                <span class="dock-summary-main">
+                  <b id="pending-count">0</b> 待处理 · <b id="failed-count">0</b> 失败
+                </span>
+                <span id="dock-save-target" class="dock-summary-sub">写入目录：未选择</span>
+              </div>
+              <button id="download-selected-btn" class="button button-accent dock-cta" type="button" disabled>
+                <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+                <span id="download-selected-label" class="button-label">下载选中项</span>
+              </button>
+            </footer>
           </section>
         </div>
 
-        <section class="activity-section" aria-labelledby="activity-heading">
-          <div class="section-header">
-            <div>
-              <p class="section-kicker">ACTIVITY</p>
+        <section
+          class="activity-section"
+          data-view-panel="activity"
+          aria-labelledby="activity-heading"
+        >
+          <div class="activity-card">
+            <div class="section-header activity-header">
               <h2 id="activity-heading">活动记录</h2>
+              <button id="clear-activity-btn" class="button button-ghost button-compact" type="button">清空记录</button>
             </div>
-            <button id="clear-activity-btn" class="button button-ghost button-compact" type="button">清空</button>
+            <ol id="activity-list" class="activity-list" aria-live="polite">
+              <li id="activity-empty" class="activity-empty">尚无活动记录</li>
+            </ol>
           </div>
-          <ol id="activity-list" class="activity-list" aria-live="polite">
-            <li id="activity-empty" class="activity-empty">尚无活动记录</li>
-          </ol>
         </section>
       </main>
     </div>
@@ -186,8 +307,14 @@
 
     <dialog id="confirm-dialog" class="confirm-dialog">
       <form method="dialog" class="dialog-content">
-        <div class="dialog-icon" aria-hidden="true">!</div>
-        <div>
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+        </div>
+        <div class="dialog-copy">
           <h2 id="confirm-title">确认操作</h2>
           <p id="confirm-message">此操作需要确认。</p>
         </div>
@@ -212,8 +339,8 @@
           </div>
         </div>
         <div class="item-actions">
-          <button class="icon-button watch-edit" type="button" title="编辑" aria-label="编辑关注项">✎</button>
-          <button class="icon-button is-danger watch-delete" type="button" title="删除" aria-label="删除关注项">×</button>
+          <button class="icon-button watch-edit" type="button" title="编辑" aria-label="编辑关注项"></button>
+          <button class="icon-button is-danger watch-delete" type="button" title="删除" aria-label="删除关注项"></button>
         </div>
       </article>
     </template>
@@ -222,7 +349,7 @@
       <section class="update-group">
         <header class="update-group-header">
           <button class="update-group-toggle" type="button" aria-expanded="false">
-            <span class="update-group-chevron" aria-hidden="true">›</span>
+            <span class="update-group-chevron" aria-hidden="true"></span>
             <span class="update-group-title"></span>
             <span class="update-group-count"></span>
           </button>
@@ -238,12 +365,16 @@
           <span class="sr-only">选择章节</span>
         </label>
         <div class="update-title-cell">
-          <strong class="update-title"></strong>
+          <div class="update-row-top">
+            <strong class="update-title"></strong>
+            <span class="status-pill update-status"></span>
+          </div>
+          <div class="update-row-meta">
+            <span class="update-aid"></span>
+            <time class="update-discovered"></time>
+          </div>
           <span class="update-error" hidden></span>
         </div>
-        <span class="update-aid"></span>
-        <time class="update-discovered"></time>
-        <span class="status-pill update-status"></span>
       </article>
     </template>
   </body>

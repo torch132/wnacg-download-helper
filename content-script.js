@@ -3,6 +3,7 @@
   const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
   const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
   const BUTTON_CLASS = "wnacg-helper-download";
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
   function albumInfo(item) {
     const titleLink = item.querySelector(
@@ -62,26 +63,46 @@
     link.dataset.wnacgHelperTitleHighlighted = "true";
   }
 
-  function icon() {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("aria-hidden", "true");
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", "M12 3v12m0 0 5-5m-5 5-5-5M5 21h14");
-    svg.append(path);
+  function svgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      el.setAttribute(key, value);
+    }
+    return el;
+  }
+
+  function iconForState(state = "idle") {
+    const svg = svgEl("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+    if (state === "downloading") {
+      svg.append(svgEl("path", { d: "M21 12a9 9 0 1 1-6.2-8.56" }));
+    } else if (state === "complete") {
+      svg.append(svgEl("polyline", { points: "5 12.5 10 17.5 19 7.5" }));
+    } else if (state === "error") {
+      svg.append(
+        svgEl("path", { d: "M3 12a9 9 0 1 0 3-6.7L3 8" }),
+        svgEl("polyline", { points: "3 3 3 8 8 8" })
+      );
+    } else {
+      svg.append(svgEl("path", { d: "M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M5 20h14" }));
+    }
     return svg;
   }
 
   function setButtonState(button, state, message) {
-    button.dataset.state = state;
-    button.disabled = state === "downloading";
+    const normalized = ["idle", "downloading", "complete", "error"].includes(state) ? state : "idle";
+    const changed = button.dataset.state !== normalized || !button.firstElementChild;
+    button.dataset.state = normalized;
+    button.disabled = normalized === "downloading";
+    if (changed) {
+      button.replaceChildren(iconForState(normalized));
+    }
     const labels = {
       idle: "一键下载",
       downloading: "正在下载",
       complete: "下载完成",
       error: "下载失败，点击重试"
     };
-    const label = message || labels[state] || labels.idle;
+    const label = message || labels[normalized] || labels.idle;
     button.setAttribute("aria-label", label);
     button.title = label;
   }
@@ -93,7 +114,6 @@
     button.dataset.aid = aid;
     button.dataset.title = title;
     button.dataset.collection = isCollection ? "true" : "false";
-    button.append(icon());
     setButtonState(button, "idle");
     return button;
   }

@@ -49,7 +49,13 @@ let localArchiveCount = 0;
 let currentPageSnapshot = null;
 let editingWatchId = null;
 let busy = false;
+let activeView = "updates";
+let directoryDrawerOpen = false;
+let directoryDrawerUserToggled = false;
+let lastLibraryPermission = "missing";
+let lastDirectoryPermission = "missing";
 const expandedUpdateGroups = new Set();
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 const elements = {};
 
@@ -243,6 +249,17 @@ function collectElements() {
   for (const id of [
     "choose-directory-btn",
     "choose-library-btn",
+    "toggle-directories-btn",
+    "directories-health-dot",
+    "directory-drawer",
+    "library-control-card",
+    "directory-control-card",
+    "library-pill-dot",
+    "library-pill-status",
+    "library-pill-name",
+    "directory-pill-dot",
+    "directory-pill-status",
+    "directory-pill-name",
     "library-name",
     "library-status",
     "library-indicator",
@@ -250,12 +267,14 @@ function collectElements() {
     "directory-status",
     "directory-indicator",
     "watch-form",
+    "watch-form-hint",
     "watch-prefix-input",
     "watch-submit-btn",
     "watch-cancel-edit",
     "watch-list",
     "watch-empty",
     "scan-btn",
+    "scan-btn-label",
     "scan-status",
     "scan-progress",
     "scan-progress-label",
@@ -263,8 +282,11 @@ function collectElements() {
     "scan-progress-bar",
     "select-all-updates",
     "download-selected-btn",
+    "download-selected-label",
+    "dock-save-target",
     "ignore-selected-btn",
     "retry-failed-btn",
+    "retry-failed-label",
     "updates-list",
     "updates-empty",
     "activity-list",
@@ -273,6 +295,8 @@ function collectElements() {
     "watch-count",
     "pending-count",
     "failed-count",
+    "tab-pending-count",
+    "tab-failed-pip",
     "selection-count",
     "toast-region",
     "confirm-dialog",
@@ -288,6 +312,21 @@ function collectElements() {
 function bindEvents() {
   elements["choose-directory-btn"]?.addEventListener("click", handleDirectoryAction);
   elements["choose-library-btn"]?.addEventListener("click", handleLibraryAction);
+  elements["toggle-directories-btn"]?.addEventListener("click", () => {
+    directoryDrawerUserToggled = true;
+    setDirectoryDrawerOpen(!directoryDrawerOpen);
+  });
+  for (const trigger of document.querySelectorAll("[data-dir-toggle]")) {
+    trigger.addEventListener("click", () => {
+      directoryDrawerUserToggled = true;
+      setDirectoryDrawerOpen(!directoryDrawerOpen);
+    });
+  }
+  for (const tab of document.querySelectorAll("[data-view-tab]")) {
+    tab.addEventListener("click", () => {
+      setActiveView(tab.dataset.viewTab || "updates");
+    });
+  }
   elements["watch-form"]?.addEventListener("submit", handleWatchSubmit);
   elements["watch-cancel-edit"]?.addEventListener("click", cancelWatchEdit);
   elements["watch-list"]?.addEventListener("click", handleWatchListClick);
@@ -300,6 +339,40 @@ function bindEvents() {
   elements["ignore-selected-btn"]?.addEventListener("click", ignoreSelected);
   elements["retry-failed-btn"]?.addEventListener("click", retryFailed);
   elements["clear-activity-btn"]?.addEventListener("click", clearActivity);
+}
+
+function setActiveView(view) {
+  if (!["updates", "watches", "activity"].includes(view)) return;
+  activeView = view;
+  document.body.dataset.activeView = view;
+  for (const tab of document.querySelectorAll("[data-view-tab]")) {
+    const selected = tab.dataset.viewTab === view;
+    tab.classList.toggle("is-active", selected);
+    tab.setAttribute("aria-selected", String(selected));
+  }
+}
+
+function setDirectoryDrawerOpen(open) {
+  directoryDrawerOpen = Boolean(open);
+  document.body.dataset.dirOpen = String(directoryDrawerOpen);
+  elements["directory-drawer"]?.toggleAttribute("hidden", !directoryDrawerOpen);
+  elements["toggle-directories-btn"]?.setAttribute("aria-expanded", String(directoryDrawerOpen));
+}
+
+function syncDirectoryOverview() {
+  const perms = [lastLibraryPermission, lastDirectoryPermission];
+  const hasError = perms.some((p) => p === "unavailable" || p === "denied");
+  const hasWarn = perms.some((p) => p === "prompt" || p === "missing");
+  const allGranted = perms.every((p) => p === "granted");
+  const healthDot = elements["directories-health-dot"];
+  if (healthDot) {
+    healthDot.classList.toggle("is-online", allGranted);
+    healthDot.classList.toggle("is-error", hasError);
+    healthDot.classList.toggle("is-warn", !hasError && hasWarn);
+  }
+  if (!directoryDrawerUserToggled) {
+    setDirectoryDrawerOpen(!allGranted);
+  }
 }
 
 function pageUrl(page) {
@@ -434,35 +507,66 @@ async function handleDirectoryAction() {
 
 async function refreshDirectoryStatus() {
   const permission = await queryDirectoryPermission(directoryHandle);
+  lastDirectoryPermission = permission;
   const statusElement = elements["directory-status"];
   const nameElement = elements["directory-name"];
   const button = elements["choose-directory-btn"];
   const indicator = elements["directory-indicator"];
   if (!statusElement || !nameElement || !button) return;
 
+  const isOnline = permission === "granted";
+  const isError = permission === "unavailable" || permission === "denied";
+  const isWarn = permission === "prompt";
+
   statusElement.dataset.state = permission;
-  indicator?.classList.toggle("is-online", permission === "granted");
-  indicator?.classList.toggle(
-    "is-error",
-    permission === "unavailable" || permission === "denied"
-  );
+  indicator?.classList.toggle("is-online", isOnline);
+  indicator?.classList.toggle("is-warn", isWarn);
+  indicator?.classList.toggle("is-error", isError);
+  elements["directory-control-card"]?.classList.toggle("is-warn", isWarn);
+  elements["directory-control-card"]?.classList.toggle("is-error", isError);
+  button.classList.toggle("button-warning-soft", isWarn);
+  button.classList.toggle("button-secondary", !isWarn);
+
   if (permission === "granted") {
     statusElement.textContent = "已连接";
     nameElement.textContent = directoryHandle.name;
+    nameElement.title = directoryHandle.name;
     button.textContent = "更换目录";
   } else if (permission === "prompt") {
     statusElement.textContent = "需要授权";
     nameElement.textContent = directoryHandle?.name || "未选择";
+    nameElement.title = nameElement.textContent;
     button.textContent = "重新授权";
   } else if (permission === "unavailable") {
     statusElement.textContent = "目录不可用";
     nameElement.textContent = directoryHandle?.name || "未选择";
+    nameElement.title = nameElement.textContent;
     button.textContent = "重新选择";
   } else {
     statusElement.textContent = "未连接";
     nameElement.textContent = "未选择";
+    nameElement.title = "未选择目录";
     button.textContent = "选择目录";
   }
+
+  const pill = document.querySelector('[data-dir-toggle="save"]');
+  pill?.classList.toggle("is-warn", isWarn);
+  pill?.classList.toggle("is-error", isError);
+  elements["directory-pill-dot"]?.classList.toggle("is-online", isOnline);
+  elements["directory-pill-dot"]?.classList.toggle("is-warn", isWarn);
+  elements["directory-pill-dot"]?.classList.toggle("is-error", isError);
+  if (elements["directory-pill-status"]) {
+    elements["directory-pill-status"].textContent = isOnline ? "可写" : statusElement.textContent;
+  }
+  if (elements["directory-pill-name"]) {
+    elements["directory-pill-name"].textContent = nameElement.textContent;
+  }
+  if (elements["dock-save-target"]) {
+    elements["dock-save-target"].textContent = isOnline
+      ? `写入 ${directoryHandle.name}`
+      : `保存目录：${statusElement.textContent}`;
+  }
+  syncDirectoryOverview();
 }
 
 async function handleLibraryAction() {
@@ -491,21 +595,50 @@ async function handleLibraryAction() {
 
 async function refreshLibraryStatus() {
   const permission = await queryLibraryPermission(libraryHandle);
+  lastLibraryPermission = permission;
   const status = elements["library-status"];
   const name = elements["library-name"];
   const button = elements["choose-library-btn"];
   const indicator = elements["library-indicator"];
   if (!status || !name || !button) return;
+
+  const isOnline = permission === "granted";
+  const isError = permission === "unavailable" || permission === "denied";
+  const isWarn = permission === "prompt";
+
   status.dataset.state = permission;
-  indicator?.classList.toggle("is-online", permission === "granted");
-  indicator?.classList.toggle("is-error", permission === "unavailable" || permission === "denied");
+  indicator?.classList.toggle("is-online", isOnline);
+  indicator?.classList.toggle("is-warn", isWarn);
+  indicator?.classList.toggle("is-error", isError);
+  elements["library-control-card"]?.classList.toggle("is-warn", isWarn);
+  elements["library-control-card"]?.classList.toggle("is-error", isError);
+  button.classList.toggle("button-warning-soft", isWarn);
+  button.classList.toggle("button-secondary", !isWarn);
+
   name.textContent = libraryHandle?.name || "未选择目录";
-  status.textContent = permission === "granted" ? `已连接 · ${localArchiveCount} 个 ZIP`
-    : permission === "prompt" ? "需要授权"
+  name.title = libraryHandle?.name || "请选择包含漫画名子目录的根目录";
+  status.textContent = isOnline ? `已连接 · ${localArchiveCount} 个 ZIP`
+    : isWarn ? "需要授权"
       : permission === "missing" ? "未连接" : "目录不可用";
-  button.textContent = permission === "granted" ? "更换漫画库"
-    : permission === "prompt" ? "重新授权"
+  button.textContent = isOnline ? "更换漫画库"
+    : isWarn ? "重新授权"
       : permission === "missing" ? "选择漫画库" : "重新选择漫画库";
+
+  const pill = document.querySelector('[data-dir-toggle="library"]');
+  pill?.classList.toggle("is-warn", isWarn);
+  pill?.classList.toggle("is-error", isError);
+  elements["library-pill-dot"]?.classList.toggle("is-online", isOnline);
+  elements["library-pill-dot"]?.classList.toggle("is-warn", isWarn);
+  elements["library-pill-dot"]?.classList.toggle("is-error", isError);
+  if (elements["library-pill-status"]) {
+    elements["library-pill-status"].textContent = isOnline
+      ? `${localArchiveCount} ZIP`
+      : status.textContent;
+  }
+  if (elements["library-pill-name"]) {
+    elements["library-pill-name"].textContent = name.textContent;
+  }
+  syncDirectoryOverview();
 }
 
 function localArchiveFor(comicName, title, aid) {
@@ -745,7 +878,9 @@ function handleWatchListClick(event) {
     editingWatchId = watch.id;
     elements["watch-prefix-input"].value = watch.prefix;
     elements["watch-prefix-input"].focus();
-    if (elements["watch-submit-btn"]) elements["watch-submit-btn"].textContent = "保存并重建基线";
+    elements["watch-form"]?.classList.add("is-editing");
+    if (elements["watch-form-hint"]) elements["watch-form-hint"].textContent = "保存后将重新建立扫描基线";
+    setButtonLabel(elements["watch-submit-btn"], "保存");
     elements["watch-cancel-edit"]?.removeAttribute("hidden");
   } else if (button.dataset.action === "delete") {
     void deleteWatch(watch);
@@ -780,7 +915,9 @@ async function deleteWatch(watch) {
 function cancelWatchEdit() {
   editingWatchId = null;
   elements["watch-form"]?.reset();
-  if (elements["watch-submit-btn"]) elements["watch-submit-btn"].textContent = "添加关注";
+  elements["watch-form"]?.classList.remove("is-editing");
+  if (elements["watch-form-hint"]) elements["watch-form-hint"].textContent = "匹配当前页 & 韩漫栏目";
+  setButtonLabel(elements["watch-submit-btn"], "添加");
   elements["watch-cancel-edit"]?.setAttribute("hidden", "");
 }
 
@@ -988,6 +1125,7 @@ function handleUpdateGroupToggle(event) {
 
   const expanded = toggle.getAttribute("aria-expanded") !== "true";
   toggle.setAttribute("aria-expanded", String(expanded));
+  group?.classList.toggle("is-open", expanded);
   rows.hidden = !expanded;
   if (expanded) expandedUpdateGroups.add(comicName);
   else expandedUpdateGroups.delete(comicName);
@@ -1217,7 +1355,7 @@ function renderWatches() {
   }
 
   for (const watch of state.watches) {
-    const item = createElement("article", "watch-item");
+    const item = createElement("article", watch.enabled ? "watch-item" : "watch-item is-paused");
     const main = createElement("div", "watch-item-main");
     const toggle = createElement("label", "switch");
     const checkbox = createElement("input");
@@ -1229,20 +1367,29 @@ function renderWatches() {
     toggle.append(checkbox, createElement("span", "switch-track"));
 
     const copy = createElement("div", "watch-copy");
-    copy.append(
-      textElement("strong", watch.prefix, "watch-title"),
+    const titleEl = textElement("strong", watch.prefix, "watch-title");
+    titleEl.title = watch.prefix;
+    const baselineLabel = formatBaselineLabel(watch);
+    const meta = createElement("div", "watch-meta");
+    meta.append(
       textElement(
         "span",
-        `基线：${formatBaselineLabel(watch)}`,
-        "watch-meta"
+        baselineLabel.startsWith("已记录") ? baselineLabel : `基线 ${baselineLabel}`,
+        "baseline-chip"
+      ),
+      textElement(
+        "span",
+        !watch.enabled ? "已停用" : watch.isCollection ? "合集复查" : "单话追踪",
+        "watch-kind-label"
       )
     );
+    copy.append(titleEl, meta);
 
     main.append(toggle, copy);
     const actions = createElement("div", "item-actions");
     actions.append(
-      actionButton("✎", "edit", watch.id, "icon-button", "编辑关注项"),
-      actionButton("×", "delete", watch.id, "icon-button is-danger", "删除关注项")
+      iconActionButton("edit", "edit", watch.id, "icon-button", "编辑关注项"),
+      iconActionButton("trash", "delete", watch.id, "icon-button is-danger", "删除关注项")
     );
     item.append(main, actions);
     list.append(item);
@@ -1275,19 +1422,23 @@ function renderUpdates() {
 
   let groupIndex = 0;
   for (const [comicName, records] of groups) {
-    const group = createElement("section", "update-group");
+    const expanded = expandedUpdateGroups.has(comicName);
+    const group = createElement("section", expanded ? "update-group is-open" : "update-group");
     const heading = createElement("header", "update-group-header");
     const toggle = createElement("button", "update-group-toggle");
     const rows = createElement("div", "update-group-rows");
     const rowsId = `update-group-rows-${groupIndex}`;
-    const expanded = expandedUpdateGroups.has(comicName);
     toggle.type = "button";
     toggle.dataset.comicName = comicName;
     toggle.setAttribute("aria-expanded", String(expanded));
     toggle.setAttribute("aria-controls", rowsId);
-    const chevron = textElement("span", "›", "update-group-chevron");
+    const chevron = createElement("span", "update-group-chevron");
     chevron.setAttribute("aria-hidden", "true");
-    const title = textElement("strong", comicName, "update-group-title");
+    chevron.append(createSvgIcon("chevron"));
+    const title = createElement("strong", "update-group-title");
+    const nameEl = textElement("span", comicName, "update-group-name");
+    nameEl.title = comicName;
+    title.append(nameEl);
     if (records.some((record) => [
       UPDATE_STATUS.PENDING,
       UPDATE_STATUS.FAILED,
@@ -1324,28 +1475,41 @@ function renderUpdateRow(record) {
 
   const checkboxLabel = createElement("label", "row-check");
   checkboxLabel.append(checkbox);
+
   const copy = createElement("div", "update-title-cell");
+  const topRow = createElement("div", "update-row-top");
   const titleLink = createElement("a", "update-title");
   appendHighlightedTitle(titleLink, record.title);
   titleLink.href = record.sourceUrl;
   titleLink.target = "_blank";
   titleLink.rel = "noreferrer";
-  copy.append(titleLink);
-  if (record.filePath) copy.append(textElement("span", record.filePath, "file-path"));
-  if (record.error) copy.append(textElement("span", record.error, "update-error"));
-  if (record.replacement && record.status !== UPDATE_STATUS.DOWNLOADED) {
-    copy.append(textElement("span", `将替换：${record.replacement.relativePath}`, "file-path"));
-  }
-  if (record.replacementCleanupError) {
-    copy.append(textElement("span", record.replacementCleanupError, "update-error"));
-  }
-  row.append(
-    checkboxLabel,
-    copy,
-    textElement("span", record.aid, "update-aid"),
-    textElement("time", formatDate(record.detectedAt), "update-discovered"),
+  topRow.append(
+    titleLink,
     textElement("span", statusLabel(record.status), `status-pill is-${record.status}`)
   );
+
+  const metaRow = createElement("div", "update-row-meta");
+  metaRow.append(
+    textElement("span", `#${record.aid}`, "update-aid"),
+    textElement("span", "·", "update-meta-sep"),
+    textElement("time", formatDate(record.detectedAt), "update-discovered")
+  );
+
+  copy.append(topRow, metaRow);
+  if (record.replacement && record.status !== UPDATE_STATUS.DOWNLOADED) {
+    copy.append(noteElement("replace", `将替换：${record.replacement.relativePath}`, "file-path is-replace"));
+  }
+  if (record.error) {
+    copy.append(noteElement("alert", record.error, "update-error"));
+  }
+  if (record.replacementCleanupError) {
+    copy.append(noteElement("alert", record.replacementCleanupError, "update-error"));
+  }
+  if (record.filePath) {
+    copy.append(noteElement("file", record.filePath, "file-path"));
+  }
+
+  row.append(checkboxLabel, copy);
   return row;
 }
 
@@ -1372,11 +1536,16 @@ function renderActivity() {
   }
   for (const entry of state.activity.slice(0, 30)) {
     const row = createElement("li", `activity-item level-${entry.level}`);
-    row.append(
-      textElement("time", formatDate(entry.createdAt), "activity-time"),
+    const dot = createElement("span", "activity-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const body = createElement("div", "activity-body");
+    const meta = createElement("div", "activity-meta");
+    meta.append(
       textElement("span", activityLabel(entry.level), "activity-type"),
-      textElement("span", entry.message, "activity-message")
+      textElement("time", formatDate(entry.createdAt), "activity-time")
     );
+    body.append(meta, textElement("span", entry.message, "activity-message"));
+    row.append(dot, body);
     list.append(row);
   }
 }
@@ -1387,8 +1556,26 @@ function renderActions() {
   const failed = visibleUpdates().filter((record) => record.status === UPDATE_STATUS.FAILED);
   if (elements["pending-count"]) elements["pending-count"].textContent = actionable.length;
   if (elements["failed-count"]) elements["failed-count"].textContent = failed.length;
+  if (elements["tab-pending-count"]) elements["tab-pending-count"].textContent = actionable.length;
+  elements["tab-failed-pip"]?.toggleAttribute("hidden", failed.length === 0);
   if (elements["selection-count"]) {
-    elements["selection-count"].textContent = `已选 ${selected.length} 项`;
+    elements["selection-count"].textContent = actionable.length > 0
+      ? `已选 ${selected.length} / ${actionable.length}`
+      : "已选 0 项";
+  }
+  if (elements["download-selected-label"]) {
+    elements["download-selected-label"].textContent = selected.length > 0
+      ? `下载选中项 (${selected.length})`
+      : "下载选中项";
+  }
+  if (elements["retry-failed-label"]) {
+    elements["retry-failed-label"].textContent = failed.length > 0
+      ? `重试 ${failed.length}`
+      : "重试失败";
+  }
+  if (elements["retry-failed-btn"]) {
+    elements["retry-failed-btn"].classList.toggle("button-danger-soft", failed.length > 0);
+    elements["retry-failed-btn"].classList.toggle("button-ghost", failed.length === 0);
   }
   const allCheckbox = elements["select-all-updates"];
   if (allCheckbox) {
@@ -1401,19 +1588,23 @@ function renderActions() {
   setDisabled(elements["retry-failed-btn"], failed.length === 0 || busy);
   setDisabled(elements["scan-btn"], busy || state.watches.every((watch) => !watch.enabled));
   setDisabled(elements["choose-directory-btn"], busy);
+  setDisabled(elements["choose-library-btn"], busy);
 }
 
 function renderLastScan() {
   const status = elements["scan-status"];
   if (!status || busy) return;
   status.textContent = state.lastScanAt
-    ? `上次检查：${formatDate(state.lastScanAt)}`
+    ? `上次检查 ${formatDate(state.lastScanAt)}`
     : "尚未检查";
 }
 
 function setBusy(value, message = "") {
   busy = value;
   document.body.toggleAttribute("data-busy", value);
+  if (elements["scan-btn-label"]) {
+    elements["scan-btn-label"].textContent = value ? "执行中" : "检查更新";
+  }
   if (elements["scan-status"] && message) {
     elements["scan-status"].textContent = `${message} · 侧栏任务进行中`;
   }
@@ -1476,6 +1667,75 @@ function confirmAction(title, message) {
     elements["confirm-cancel"].addEventListener("click", cancel, { once: true });
     elements["confirm-ok"].addEventListener("click", accept, { once: true });
   });
+}
+
+function createSvgElement(tag, attrs) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    el.setAttribute(key, value);
+  }
+  return el;
+}
+
+function createSvgIcon(kind) {
+  const svg = createSvgElement("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+  if (kind === "chevron") {
+    svg.append(createSvgElement("polyline", { points: "9 6 15 12 9 18" }));
+  } else if (kind === "edit") {
+    svg.append(
+      createSvgElement("path", { d: "M12 20h9" }),
+      createSvgElement("path", { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" })
+    );
+  } else if (kind === "trash") {
+    svg.append(
+      createSvgElement("polyline", { points: "3 6 5 6 21 6" }),
+      createSvgElement("path", { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" }),
+      createSvgElement("path", { d: "M10 11v6M14 11v6" })
+    );
+  } else if (kind === "replace") {
+    svg.append(
+      createSvgElement("polyline", { points: "17 1 21 5 17 9" }),
+      createSvgElement("path", { d: "M3 11V9a4 4 0 0 1 4-4h14" }),
+      createSvgElement("polyline", { points: "7 23 3 19 7 15" }),
+      createSvgElement("path", { d: "M21 13v2a4 4 0 0 1-4 4H3" })
+    );
+  } else if (kind === "alert") {
+    svg.append(
+      createSvgElement("circle", { cx: "12", cy: "12", r: "10" }),
+      createSvgElement("line", { x1: "12", y1: "8", x2: "12", y2: "12" }),
+      createSvgElement("line", { x1: "12", y1: "16", x2: "12.01", y2: "16" })
+    );
+  } else if (kind === "file") {
+    svg.append(
+      createSvgElement("path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }),
+      createSvgElement("polyline", { points: "14 2 14 8 20 8" })
+    );
+  }
+  return svg;
+}
+
+function iconActionButton(iconKind, action, id, extraClass = "icon-button", ariaLabel = action) {
+  const button = createElement("button", extraClass);
+  button.type = "button";
+  button.dataset.action = action;
+  button.dataset.id = id;
+  button.setAttribute("aria-label", ariaLabel);
+  button.title = ariaLabel;
+  button.append(createSvgIcon(iconKind));
+  return button;
+}
+
+function noteElement(iconKind, text, className) {
+  const box = createElement("span", className);
+  box.append(createSvgIcon(iconKind), textElement("span", text));
+  return box;
+}
+
+function setButtonLabel(button, label) {
+  if (!button) return;
+  const labelNode = button.querySelector(".button-label");
+  if (labelNode) labelNode.textContent = label;
+  else button.textContent = label;
 }
 
 function actionButton(label, action, id, extraClass = "text-button", ariaLabel = label) {
