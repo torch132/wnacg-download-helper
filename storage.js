@@ -1,4 +1,4 @@
-const STORAGE_KEY = "wnacgStateV1";
+export const STORAGE_KEY = "wnacgStateV1";
 const STATE_LOCK = "wnacg-state-write";
 
 const EMPTY_STATE = Object.freeze({
@@ -15,7 +15,7 @@ export async function loadAppState() {
   return normalizeState(stored[STORAGE_KEY]);
 }
 
-function normalizeState(value = {}) {
+export function normalizeAppState(value = {}) {
   return {
     ...EMPTY_STATE,
     ...value,
@@ -24,6 +24,10 @@ function normalizeState(value = {}) {
     quickDownloads: Array.isArray(value.quickDownloads) ? value.quickDownloads : [],
     activity: Array.isArray(value.activity) ? value.activity : []
   };
+}
+
+function normalizeState(value = {}) {
+  return normalizeAppState(value);
 }
 
 export async function saveAppState(state) {

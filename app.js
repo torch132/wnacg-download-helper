@@ -9,6 +9,7 @@ import {
   findLongestPrefixMatch,
   formatBaselineLabel,
   isAllowedDownloadUrl,
+  isSameVersionEquivalentUpdate,
   normalizeTitle,
   parseAlbumListHtml,
   parseCollectionChapterPage,
@@ -34,7 +35,13 @@ import {
   scanLocalArchiveIndex,
   writeZipReplacingArchive
 } from "./file-system.js";
-import { addActivity, loadAppState, saveAppState, updateAppState } from "./storage.js";
+import {
+  STORAGE_KEY,
+  addActivity,
+  loadAppState,
+  normalizeAppState,
+  updateAppState
+} from "./storage.js";
 
 const CATEGORY_URL = "https://www.wnacg.com/albums-index-cate-20.html";
 const MAX_SCAN_PAGES = 20;
@@ -49,6 +56,9 @@ let localArchiveCount = 0;
 let currentPageSnapshot = null;
 let editingWatchId = null;
 let busy = false;
+let pendingExternalSync = false;
+let inLocalCommit = 0;
+let activeConfirmAbort = null;
 let activeView = "updates";
 let directoryDrawerOpen = false;
 let directoryDrawerUserToggled = false;
@@ -61,24 +71,65 @@ const elements = {};
 
 document.addEventListener("DOMContentLoaded", init);
 
+/**
+ * 统一通过存储写锁对最新持久化状态做局部原子修改，
+ * 避免常驻侧栏用陈旧内存快照整表覆盖后台刚写入的 updates。
+ */
+async function commitState(mutator) {
+  inLocalCommit += 1;
+  try {
+    state = await updateAppState(mutator);
+    return state;
+  } finally {
+    inLocalCommit -= 1;
+  }
+}
+
+async function syncPendingExternalState() {
+  if (busy || !pendingExternalSync) return;
+  pendingExternalSync = false;
+  const latest = await loadAppState().catch(() => null);
+  if (!latest) return;
+  if (busy) {
+    pendingExternalSync = true;
+    return;
+  }
+  state = latest;
+  renderAll();
+}
+
+function handleStorageChanged(changes, areaName) {
+  if (areaName !== "local" || !changes?.[STORAGE_KEY]?.newValue || !state) return;
+  // 侧栏执行长时间任务期间先记录待刷新，待任务结束时再重读同步，避免撕裂进行中的 UI 状态。
+  if (busy) {
+    pendingExternalSync = true;
+    return;
+  }
+  state = normalizeAppState(changes[STORAGE_KEY].newValue);
+  if (inLocalCommit === 0) {
+    renderAll();
+  }
+}
+
 async function init() {
   collectElements();
   bindEvents();
   state = await loadAppState();
 
   let recovered = 0;
-  state.updates = state.updates.map((record) => {
-    if (record.status !== UPDATE_STATUS.DOWNLOADING) return record;
-    recovered += 1;
-    return transitionUpdate(record, UPDATE_STATUS.FAILED, {
-      error: "上次下载因侧栏关闭或浏览器中断，请重试。"
+  if (state.updates.some((record) => record.status === UPDATE_STATUS.DOWNLOADING)) {
+    await commitState((latest) => {
+      latest.updates = latest.updates.map((record) => {
+        if (record.status !== UPDATE_STATUS.DOWNLOADING) return record;
+        recovered += 1;
+        return transitionUpdate(record, UPDATE_STATUS.FAILED, {
+          error: "上次下载因侧栏关闭或浏览器中断，请重试。"
+        });
+      });
+      if (recovered > 0) {
+        addActivity(latest, "warning", `已恢复 ${recovered} 个被中断的下载任务。`);
+      }
     });
-  });
-  if (recovered > 0) {
-    addActivity(state, "warning", `已恢复 ${recovered} 个被中断的下载任务。`);
-  }
-  if (recovered > 0) {
-    await saveAppState(state);
   }
 
   [directoryHandle, libraryHandle, currentPageSnapshot] = await Promise.all([
@@ -92,17 +143,17 @@ async function init() {
     await refreshLibraryStatus();
     return false;
   });
-  const originalCount = state.updates.length;
-  const imported = libraryReady ? await importCurrentPageMatches(state.watches) : [];
-  if (state.updates.length !== originalCount || imported.length > 0) {
-    if (imported.length > 0) {
+  const imported = libraryReady
+    ? await importCurrentPageMatches(state.watches, new Map(), { persist: true })
+    : [];
+  if (imported.length > 0) {
+    await commitState((latest) => {
       addActivity(
-        state,
+        latest,
         "success",
         `已从当前页面识别 ${imported.length} 个匹配章节。`
       );
-    }
-    await saveAppState(state);
+    });
   }
   await refreshDirectoryStatus();
   renderAll();
@@ -162,10 +213,28 @@ async function refreshCurrentPageSnapshot() {
   return currentPageSnapshot;
 }
 
+async function applyCandidateAlbums(albums, watches) {
+  if (!albums.length) return [];
+  let added = [];
+  await commitState((latest) => {
+    const result = createUpdateCandidates({
+      albums,
+      watchItems: watches,
+      existingRecords: latest.updates,
+      findLocalArchive: localArchiveFor,
+      findLocalReplacement: localReplacementFor,
+      detectedAt: new Date().toISOString()
+    });
+    latest.updates = result.records;
+    added = result.added;
+  });
+  return added;
+}
+
 async function importCurrentPageMatches(
   watches,
   collectionCache = new Map(),
-  { includeCurrentPage = false } = {}
+  { includeCurrentPage = false, persist = true } = {}
 ) {
   if (!currentPageSnapshot?.albums?.length || watches.length === 0) return [];
   const albums = await expandMatchedCollections(
@@ -174,34 +243,37 @@ async function importCurrentPageMatches(
     collectionCache
   );
   const isTagPage = buildTagPageScanPlan(currentPageSnapshot.url, MAX_TAG_SCAN_PAGES).length > 0;
-  const result = createUpdateCandidates({
-    albums: isTagPage || includeCurrentPage
-      ? albums
-      : filterAlbumsAfterBaselines(albums, watches, hasLocalReplacement),
-    watchItems: watches,
-    existingRecords: state.updates,
-    findLocalArchive: localArchiveFor,
-    findLocalReplacement: localReplacementFor,
-    detectedAt: new Date().toISOString()
-  });
-  state.updates = result.records;
-  return result.added;
+  const candidateAlbums = isTagPage || includeCurrentPage
+    ? albums
+    : filterAlbumsAfterBaselines(albums, watches, hasLocalReplacement);
+  if (!persist) {
+    return candidateAlbums;
+  }
+  return applyCandidateAlbums(candidateAlbums, watches);
 }
 
-async function importCurrentTagPages(watches, { includeCurrentPage = false } = {}) {
+async function importCurrentTagPages(
+  watches,
+  { includeCurrentPage = false, collectionCache = new Map(), persist = true } = {}
+) {
   const plan = buildTagPageScanPlan(
     currentPageSnapshot?.url,
     MAX_TAG_SCAN_PAGES
   );
   if (plan.length === 0) {
+    const result = await importCurrentPageMatches(watches, collectionCache, {
+      includeCurrentPage,
+      persist
+    });
     return {
-      added: await importCurrentPageMatches(watches, new Map(), { includeCurrentPage }),
+      added: persist ? result : [],
+      albums: persist ? [] : result,
       pagesScanned: 0
     };
   }
 
   const added = [];
-  const collectionCache = new Map();
+  const collectedAlbums = [];
   const seenPageSignatures = new Set();
   const currentPage = plan.find(
     (entry) => entry.url === currentPageSnapshot.url
@@ -230,19 +302,14 @@ async function importCurrentTagPages(watches, { includeCurrentPage = false } = {
     seenPageSignatures.add(signature);
 
     const expandedAlbums = await expandMatchedCollections(albums, watches, collectionCache);
-    const result = createUpdateCandidates({
-      albums: expandedAlbums,
-      watchItems: watches,
-      existingRecords: state.updates,
-      findLocalArchive: localArchiveFor,
-      findLocalReplacement: localReplacementFor,
-      detectedAt: new Date().toISOString()
-    });
-    state.updates = result.records;
-    added.push(...result.added);
+    if (persist) {
+      added.push(...await applyCandidateAlbums(expandedAlbums, watches));
+    } else {
+      collectedAlbums.push(...expandedAlbums);
+    }
   }
 
-  return { added, pagesScanned: seenPageSignatures.size };
+  return { added, albums: collectedAlbums, pagesScanned: seenPageSignatures.size };
 }
 
 function collectElements() {
@@ -339,6 +406,7 @@ function bindEvents() {
   elements["ignore-selected-btn"]?.addEventListener("click", ignoreSelected);
   elements["retry-failed-btn"]?.addEventListener("click", retryFailed);
   elements["clear-activity-btn"]?.addEventListener("click", clearActivity);
+  globalThis.chrome?.storage?.onChanged?.addListener(handleStorageChanged);
 }
 
 function setActiveView(view) {
@@ -692,37 +760,48 @@ async function refreshLocalArchiveIndex(requestPermission = false, extraComicNam
   }
   localArchiveIndex = index;
   const checkedAt = new Date().toISOString();
-  state.updates = state.updates.map((record) => {
-    const archive = localArchiveFor(record.comicName, record.title, record.downloadAid || record.aid);
-    const replacement = localReplacementFor(record.comicName, record.title);
-    const next = {
-      ...record,
-      localCheckedAt: checkedAt,
-      localFilePresent: Boolean(archive),
-      replacement: replacement || null
-    };
-    if (archive) {
-      next.localFilePath = archive.relativePath;
-      next.status = UPDATE_STATUS.DOWNLOADED;
-      next.selected = false;
-      next.filePath = record.status === UPDATE_STATUS.DOWNLOADED && record.filePath
-        ? record.filePath : archive.relativePath;
-      next.downloadMethod = "local";
-      next.error = null;
-      next.replacementCleanupError = replacement
-        ? record.replacementCleanupError ||
-          `无修正版已存在，但旧版 ${replacement.relativePath} 仍在；请手动清理。`
-        : null;
-    } else if (replacement) {
-      next.status = UPDATE_STATUS.PENDING;
-      next.selected = true;
-      next.error = null;
-    } else if (next.replacementCleanupError) {
-      next.replacementCleanupError = null;
-    }
-    return next;
-  });
-  if (state.updates.length) await saveAppState(state);
+  if (state.updates.length) {
+    await commitState((latest) => {
+      latest.updates = latest.updates.map((record) => {
+        const archive = localArchiveFor(record.comicName, record.title, record.downloadAid || record.aid);
+        const replacement = localReplacementFor(record.comicName, record.title);
+        const next = {
+          ...record,
+          localCheckedAt: checkedAt,
+          localFilePresent: Boolean(archive),
+          replacement: replacement || null
+        };
+        if (archive) {
+          next.localFilePath = archive.relativePath;
+          next.status = UPDATE_STATUS.DOWNLOADED;
+          next.selected = false;
+          next.filePath = record.status === UPDATE_STATUS.DOWNLOADED && record.filePath
+            ? record.filePath : archive.relativePath;
+          next.downloadMethod = "local";
+          next.error = null;
+          next.replacementCleanupError = replacement
+            ? record.replacementCleanupError ||
+              `无修正版已存在，但旧版 ${replacement.relativePath} 仍在；请手动清理。`
+            : null;
+        } else if (replacement) {
+          // 尊重用户对无修正洗版的忽略决策；已有待处理项保留原勾选状态。
+          if (record.status !== UPDATE_STATUS.IGNORED) {
+            if (record.status === UPDATE_STATUS.DOWNLOADED && !record.previousFilePath) {
+              next.previousFilePath = record.filePath || null;
+            }
+            next.status = UPDATE_STATUS.PENDING;
+            next.selected = record.status === UPDATE_STATUS.PENDING
+              ? Boolean(record.selected)
+              : true;
+            next.error = null;
+          }
+        } else if (next.replacementCleanupError) {
+          next.replacementCleanupError = null;
+        }
+        return next;
+      });
+    });
+  }
   await refreshLibraryStatus();
   return true;
 }
@@ -778,23 +857,25 @@ async function handleWatchSubmit(event) {
       updatedAt: new Date().toISOString()
     };
 
-    if (editingWatchId) {
-      state.watches = state.watches.map((item) => (item.id === id ? watch : item));
-      addActivity(state, "info", `已更新关注“${prefix}”并重新建立基线；原进度记录已保留。`);
-    } else {
-      state.watches.push(watch);
-      addActivity(state, "info", `已添加关注“${prefix}”。`);
-    }
+    // 先拉取当前页/标签页候选，再原子写入关注项，避免中途报错污染内存 watches。
     const tagImport = await importCurrentTagPages([watch], { includeCurrentPage: true });
     const imported = tagImport.added;
-    if (imported.length > 0) {
-      addActivity(
-        state,
-        "success",
-        `已从当前标签 ${tagImport.pagesScanned || 1} 页加入 ${imported.length} 个章节。`
-      );
-    }
-    await saveAppState(state);
+    await commitState((latest) => {
+      if (editingWatchId) {
+        latest.watches = latest.watches.map((item) => (item.id === id ? watch : item));
+        addActivity(latest, "info", `已更新关注“${prefix}”并重新建立基线；原进度记录已保留。`);
+      } else {
+        latest.watches.push(watch);
+        addActivity(latest, "info", `已添加关注“${prefix}”。`);
+      }
+      if (imported.length > 0) {
+        addActivity(
+          latest,
+          "success",
+          `已从当前标签 ${tagImport.pagesScanned || 1} 页加入 ${imported.length} 个章节。`
+        );
+      }
+    });
     cancelWatchEdit();
     renderAll();
     showToast(
@@ -889,13 +970,21 @@ function handleWatchListClick(event) {
 
 function handleWatchListChange(event) {
   const toggle = event.target.closest('input[data-action="toggle"]');
-  if (!toggle || busy) return;
-  const watch = state.watches.find((item) => item.id === toggle.dataset.id);
-  if (!watch) return;
-  watch.enabled = toggle.checked;
-  watch.updatedAt = new Date().toISOString();
-  addActivity(state, "info", `${toggle.checked ? "已启用" : "已停用"}关注“${watch.prefix}”。`);
-  void saveAppState(state).then(renderAll);
+  if (!toggle) return;
+  if (busy) {
+    // 忙碌期间阻止变更并立即还原开关视觉状态，避免与实际 watch.enabled 脱节。
+    toggle.checked = !toggle.checked;
+    return;
+  }
+  const watchId = toggle.dataset.id;
+  const enabled = toggle.checked;
+  void commitState((latest) => {
+    const watch = latest.watches.find((item) => item.id === watchId);
+    if (!watch) return;
+    watch.enabled = enabled;
+    watch.updatedAt = new Date().toISOString();
+    addActivity(latest, "info", `${enabled ? "已启用" : "已停用"}关注“${watch.prefix}”。`);
+  }).then(renderAll);
 }
 
 async function deleteWatch(watch) {
@@ -904,10 +993,16 @@ async function deleteWatch(watch) {
     `删除“${watch.prefix}”及其待处理记录？已下载文件不会被删除。`
   );
   if (!confirmed) return;
-  state.watches = state.watches.filter((item) => item.id !== watch.id);
-  state.updates = state.updates.filter((item) => item.watchId !== watch.id);
-  addActivity(state, "info", `已删除关注“${watch.prefix}”。`);
-  await saveAppState(state);
+  await commitState((latest) => {
+    latest.watches = latest.watches.filter((item) => item.id !== watch.id);
+    // 仅移除该关注下未完成记录（pending/failed），保留 downloaded 与 ignored 历史以便重新关注后去重。
+    latest.updates = latest.updates.filter(
+      (item) =>
+        item.watchId !== watch.id ||
+        ![UPDATE_STATUS.PENDING, UPDATE_STATUS.FAILED].includes(item.status)
+    );
+    addActivity(latest, "info", `已删除关注“${watch.prefix}”。`);
+  });
   if (editingWatchId === watch.id) cancelWatchEdit();
   renderAll();
 }
@@ -977,25 +1072,29 @@ async function scanForUpdates() {
         watchId: watch.id,
         url: `https://www.wnacg.com/photos-index-aid-${item.downloadAid}.html`
       }));
-      const result = createUpdateCandidates({
-        // 当前合集每次都核对全部子话，是否已下载由本地 ZIP 决定。
-        albums,
-        watchItems: [watch],
-        existingRecords: state.updates,
-        findLocalArchive: localArchiveFor,
-        findLocalReplacement: localReplacementFor,
-        detectedAt: new Date().toISOString()
-      });
-      state.updates = result.records;
-      totalAdded += result.added.length;
+      const addedFromCollection = await applyCandidateAlbums(albums, [watch]);
+      totalAdded += addedFromCollection.length;
       const baseline = buildBaselineFromDownloadItems({ aid: sourceAid, title: watch.prefix }, items);
-      watch.collectionBaselineAid = baseline.collectionBaselineAid;
-      watch.collectionBaselineChapterIds = [...new Set([
+      const mergedChapterIds = [...new Set([
         ...(watch.collectionBaselineChapterIds || []).map(String),
         ...baseline.collectionBaselineChapterIds
       ])];
+      const updatedAt = new Date().toISOString();
+      watch.collectionBaselineAid = baseline.collectionBaselineAid;
+      watch.collectionBaselineChapterIds = mergedChapterIds;
       watch.baselineTitle = baseline.title;
-      watch.updatedAt = new Date().toISOString();
+      watch.updatedAt = updatedAt;
+      await commitState((latest) => {
+        const targetWatch = latest.watches.find((item) => item.id === watch.id);
+        if (!targetWatch) return;
+        targetWatch.collectionBaselineAid = baseline.collectionBaselineAid;
+        targetWatch.collectionBaselineChapterIds = [...new Set([
+          ...(targetWatch.collectionBaselineChapterIds || []).map(String),
+          ...baseline.collectionBaselineChapterIds
+        ])];
+        targetWatch.baselineTitle = baseline.title;
+        targetWatch.updatedAt = updatedAt;
+      });
       reachedBoundary.set(watch.id, true);
       directCollectionsScanned += 1;
     }
@@ -1030,16 +1129,8 @@ async function scanForUpdates() {
         if (!newestMatches.has(watch.id)) newestMatches.set(watch.id, album);
       }
 
-      const result = createUpdateCandidates({
-        albums: eligibleAlbums,
-        watchItems: watches,
-        existingRecords: state.updates,
-        findLocalArchive: localArchiveFor,
-        findLocalReplacement: localReplacementFor,
-        detectedAt: new Date().toISOString()
-      });
-      state.updates = result.records;
-      totalAdded += result.added.length;
+      const addedOnPage = await applyCandidateAlbums(eligibleAlbums, watches);
+      totalAdded += addedOnPage.length;
 
       for (const watchId of findReachedBaselineIds(albums, watches)) {
         reachedBoundary.set(watchId, true);
@@ -1048,6 +1139,7 @@ async function scanForUpdates() {
     }
 
     const incomplete = watches.filter((watch) => !reachedBoundary.get(watch.id));
+    const watchPatches = new Map();
     for (const watch of watches) {
       if (!reachedBoundary.get(watch.id)) continue;
       const newest = newestMatches.get(watch.id);
@@ -1056,37 +1148,47 @@ async function scanForUpdates() {
         const previousIds = String(collection.sourceAid) === String(watch.baselineAid) &&
           Array.isArray(watch.collectionBaselineChapterIds)
           ? watch.collectionBaselineChapterIds : [];
-        watch.baselineAid = collection.sourceAid;
-        watch.collectionBaselineAid = collection.newest.downloadAid;
-        watch.collectionBaselineChapterIds = [...new Set([
-          ...previousIds.map(String),
-          ...collection.chapterIds
-        ])];
-        watch.baselineTitle = collection.newest.title;
-        watch.isCollection = true;
-        watch.baselineKind = "series";
-        watch.updatedAt = new Date().toISOString();
+        watchPatches.set(watch.id, {
+          baselineAid: collection.sourceAid,
+          collectionBaselineAid: collection.newest.downloadAid,
+          collectionBaselineChapterIds: [...new Set([
+            ...previousIds.map(String),
+            ...collection.chapterIds
+          ])],
+          baselineTitle: collection.newest.title,
+          isCollection: true,
+          baselineKind: "series",
+          updatedAt: new Date().toISOString()
+        });
       } else if (newest && Number(newest.aid) > Number(watch.baselineAid)) {
-        watch.baselineAid = newest.aid;
         const baseline = await baselineFromAlbum(newest);
-        watch.baselineTitle = baseline.title;
-        watch.isCollection = Boolean(baseline.isCollection);
-        watch.collectionBaselineAid = baseline.collectionBaselineAid || null;
-        watch.collectionBaselineChapterIds = baseline.collectionBaselineChapterIds || null;
-        watch.baselineKind = "series";
-        watch.updatedAt = new Date().toISOString();
+        watchPatches.set(watch.id, {
+          baselineAid: newest.aid,
+          baselineTitle: baseline.title,
+          isCollection: Boolean(baseline.isCollection),
+          collectionBaselineAid: baseline.collectionBaselineAid || null,
+          collectionBaselineChapterIds: baseline.collectionBaselineChapterIds || null,
+          baselineKind: "series",
+          updatedAt: new Date().toISOString()
+        });
       }
     }
 
-    state.lastScanAt = new Date().toISOString();
-    addActivity(
-      state,
-      incomplete.length ? "warning" : "success",
-      `${tagPagesScanned ? `扫描标签 ${tagPagesScanned} 页、` : ""}${directCollectionsScanned ? `复查合集 ${directCollectionsScanned} 项、` : ""}扫描栏目 ${pagesScanned} 页，发现 ${totalAdded} 个新章节${
-        incomplete.length ? `；${incomplete.length} 个关注项未到达基线` : ""
-      }。`
-    );
-    await saveAppState(state);
+    const scanFinishedAt = new Date().toISOString();
+    await commitState((latest) => {
+      for (const targetWatch of latest.watches) {
+        const patch = watchPatches.get(targetWatch.id);
+        if (patch) Object.assign(targetWatch, patch);
+      }
+      latest.lastScanAt = scanFinishedAt;
+      addActivity(
+        latest,
+        incomplete.length ? "warning" : "success",
+        `${tagPagesScanned ? `扫描标签 ${tagPagesScanned} 页、` : ""}${directCollectionsScanned ? `复查合集 ${directCollectionsScanned} 项、` : ""}扫描栏目 ${pagesScanned} 页，发现 ${totalAdded} 个新章节${
+          incomplete.length ? `；${incomplete.length} 个关注项未到达基线` : ""
+        }。`
+      );
+    });
     renderAll();
     showToast(
       incomplete.length
@@ -1095,8 +1197,9 @@ async function scanForUpdates() {
       incomplete.length ? "warning" : "success"
     );
   } catch (error) {
-    addActivity(state, "error", `检查更新失败：${readableError(error)}`);
-    await saveAppState(state);
+    await commitState((latest) => {
+      addActivity(latest, "error", `检查更新失败：${readableError(error)}`);
+    });
     renderAll();
     showToast(readableError(error), "error");
   } finally {
@@ -1104,15 +1207,42 @@ async function scanForUpdates() {
   }
 }
 
+function isActionableStatus(status) {
+  return status === UPDATE_STATUS.PENDING || status === UPDATE_STATUS.FAILED;
+}
+
 function handleUpdateSelection(event) {
   const checkbox = event.target.closest(".update-checkbox");
   if (!checkbox) return;
-  const record = state.updates.find(
-    (item) => updateKey(item) === checkbox.dataset.recordKey
-  );
-  if (!record) return;
-  record.selected = checkbox.checked;
-  void saveAppState(state).then(renderActions);
+  if (busy) {
+    checkbox.checked = !checkbox.checked;
+    return;
+  }
+  const targetKey = checkbox.dataset.recordKey;
+  const checked = checkbox.checked;
+  let updatedAny = false;
+  let needsFullRender = false;
+  void commitState((latest) => {
+    const anchor = latest.updates.find((item) => updateKey(item) === targetKey);
+    if (!anchor) {
+      needsFullRender = true;
+      return;
+    }
+    // 同步更新同版本等价章节组内所有可操作记录，避免 bundle 与 album 勾选态撕裂；
+    // 已被后台置为 downloaded/ignored 的终态记录绝不改写。
+    for (const item of latest.updates) {
+      if (!isSameVersionEquivalentUpdate(item, anchor)) continue;
+      if (isActionableStatus(item.status)) {
+        item.selected = checked;
+        updatedAny = true;
+      } else if (item.status === UPDATE_STATUS.DOWNLOADED || item.status === UPDATE_STATUS.IGNORED) {
+        needsFullRender = true;
+      }
+    }
+  }).then(() => {
+    if (!updatedAny || needsFullRender) renderAll();
+    else renderActions();
+  });
 }
 
 function handleUpdateGroupToggle(event) {
@@ -1132,12 +1262,20 @@ function handleUpdateGroupToggle(event) {
 }
 
 function handleSelectAll(event) {
+  if (busy) return;
   const checked = event.target.checked;
-  const keys = new Set(actionableUpdates().map(updateKey));
-  for (const record of state.updates) {
-    if (keys.has(updateKey(record))) record.selected = checked;
-  }
-  void saveAppState(state).then(renderAll);
+  void commitState((latest) => {
+    const actionable = reconcileEquivalentChapterUpdates(latest.updates).filter((record) =>
+      isActionableStatus(record.status)
+    );
+    // 仅在锁内批量切换可操作等价组的勾选状态，绝不触碰后台已完成的终态记录。
+    for (const record of latest.updates) {
+      if (!isActionableStatus(record.status)) continue;
+      if (actionable.some((target) => isSameVersionEquivalentUpdate(record, target))) {
+        record.selected = checked;
+      }
+    }
+  }).then(renderAll);
 }
 
 async function ignoreSelected() {
@@ -1149,65 +1287,78 @@ async function ignoreSelected() {
     `将 ${selected.length} 个章节标记为已忽略？它们不会在后续扫描中再次出现。`
   );
   if (!confirmed) return;
-  const selectedKeys = new Set(selected.map(updateKey));
-  state.updates = state.updates.map((record) =>
-    selectedKeys.has(updateKey(record))
-      ? transitionUpdate(record, UPDATE_STATUS.IGNORED, {
-          ignoredAt: new Date().toISOString()
-        })
-      : record
-  );
-  addActivity(state, "info", `已忽略 ${selected.length} 个章节。`);
-  await saveAppState(state);
+  const ignoredAt = new Date().toISOString();
+  let ignoredGroups = 0;
+  await commitState((latest) => {
+    const ignoredRecordKeys = new Set();
+    for (const target of selected) {
+      let groupMatched = false;
+      for (const item of latest.updates) {
+        if (!isSameVersionEquivalentUpdate(item, target)) continue;
+        if (!isActionableStatus(item.status)) continue;
+        ignoredRecordKeys.add(updateKey(item));
+        groupMatched = true;
+      }
+      if (groupMatched) ignoredGroups += 1;
+    }
+    if (ignoredRecordKeys.size === 0) return;
+    // 同版本等价组内所有可操作记录一并置为 IGNORED，避免忽略后经由另一条原始记录复活。
+    latest.updates = latest.updates.map((record) =>
+      ignoredRecordKeys.has(updateKey(record)) && isActionableStatus(record.status)
+        ? transitionUpdate(record, UPDATE_STATUS.IGNORED, { ignoredAt })
+        : record
+    );
+    addActivity(latest, "info", `已忽略 ${ignoredGroups} 个章节。`);
+  });
   renderAll();
 }
 
 async function retryFailed() {
   if (busy) return;
-  const failedKeys = new Set(visibleUpdates()
+  const failedKeys = visibleUpdates()
     .filter((record) => record.status === UPDATE_STATUS.FAILED)
-    .map(updateKey));
-  let count = 0;
-  for (const record of state.updates) {
-    if (failedKeys.has(updateKey(record))) {
-      record.selected = true;
-      count += 1;
-    }
-  }
-  if (count === 0) {
+    .map(updateKey);
+  if (failedKeys.length === 0) {
     showToast("当前没有失败任务。", "info");
     return;
   }
-  await saveAppState(state);
-  await downloadSelected();
+  // 仅提交失败项键集合，绝不修改或顺带下载已勾选的普通待处理项与洗版项。
+  await downloadRecords(failedKeys);
 }
 
 async function downloadSelected() {
   if (busy) return;
-  if (state.updates.some((record) => record.selected && record.replacement?.source === "library") &&
-      !await ensureLibraryWritePermission(libraryHandle, true)) {
-    showToast("替换无修正版需要对旧 ZIP 所在漫画库授予写入权限；原文件不会被删除。", "warning");
-    return;
-  }
-  renderAll();
   const selected = actionableUpdates().filter((record) => record.selected);
   if (selected.length === 0) {
     showToast("本地已有文件，或当前没有选中的待下载章节。", "info");
-    setBusy(false);
+    return;
+  }
+  await downloadRecords(selected.map(updateKey));
+}
+
+async function downloadRecords(recordKeys) {
+  if (busy) return;
+  const keySet = new Set(recordKeys);
+  const selected = actionableUpdates().filter((record) => keySet.has(updateKey(record)));
+  if (selected.length === 0) {
+    showToast("本地已有文件，或当前没有可下载的章节。", "info");
     return;
   }
 
+  // 仅依据本批次目标决定是否需要漫画库写权限，避免被其他勾选/未选记录牵连。
+  const needsLibraryWrite = selected.some((record) => record.replacement?.source === "library");
+  if (needsLibraryWrite && !await ensureLibraryWritePermission(libraryHandle, true)) {
+    showToast("替换无修正版需要对旧 ZIP 所在漫画库授予写入权限；原文件不会被删除。", "warning");
+    return;
+  }
   const permission = await ensureDirectoryPermission(directoryHandle, true).catch(() => false);
   if (!permission) {
     await refreshDirectoryStatus();
     showToast("请先选择并授权目标目录。", "warning");
-    setBusy(false);
     return;
   }
-  if (selected.some((record) => record.replacement?.source === "library") &&
-      !await ensureLibraryWritePermission(libraryHandle, false)) {
+  if (needsLibraryWrite && !await ensureLibraryWritePermission(libraryHandle, false)) {
     showToast("漫画库需要写入授权才能替换旧版；请再次点击下载并完成授权。", "warning");
-    setBusy(false);
     return;
   }
 
@@ -1215,109 +1366,161 @@ async function downloadSelected() {
   let succeeded = 0;
   let failed = 0;
   const refreshedCollections = new Map();
-  for (let index = 0; index < selected.length; index += 1) {
-    const selectedRecord = selected[index];
-    let record = state.updates.find(
-      (item) => updateKey(item) === updateKey(selectedRecord)
-    );
-    if (!record) continue;
-    record = transitionUpdate(record, UPDATE_STATUS.DOWNLOADING, {
-      startedAt: new Date().toISOString()
-    });
-    replaceUpdate(record);
-    await saveAppState(state);
-    renderAll();
 
-    try {
-      setDownloadProgress(index, selected.length, record.title, 0, 0);
-      let zipUrl = record.zipUrl;
-      if (record.isCollection) {
-        const sourceAid = String(record.sourceAid);
-        if (!refreshedCollections.has(sourceAid)) {
-          refreshedCollections.set(sourceAid, resolveDownloadItems({
-            aid: sourceAid,
-            title: record.comicName,
-            isCollection: true
-          }));
-        }
-        const currentItems = await refreshedCollections.get(sourceAid);
-        const currentItem = currentItems.find(
-          (item) => item.recordKey === updateKey(record)
+  try {
+    for (let index = 0; index < selected.length; index += 1) {
+      const selectedRecord = selected[index];
+      let activeRecord = null;
+      let activeKey = null;
+
+      await commitState((latest) => {
+        const group = latest.updates.filter((item) =>
+          isSameVersionEquivalentUpdate(item, selectedRecord)
         );
-        if (!currentItem) {
-          throw new WnacgParseError("合集下载页中已找不到该子章节，请重新扫描。");
-        }
-        zipUrl = currentItem.zipUrl;
-        record.downloadPageUrl = currentItem.downloadPageUrl;
-        record.zipUrl = currentItem.zipUrl;
-      }
-      if (zipUrl && !isAllowedDownloadUrl(zipUrl)) {
-        throw new WnacgParseError("记录中的合集下载地址不受信任，请重新扫描。");
-      }
-      if (!zipUrl) {
-        const downloadHtml = await fetchText(record.downloadPageUrl);
-        zipUrl = parseDownloadPageHtml(downloadHtml, {
-          baseUrl: record.downloadPageUrl
+        if (group.length === 0) return;
+        const [projected] = reconcileEquivalentChapterUpdates(group);
+        // 若该章节在开始下载前已由后台或另一窗口置为终态，直接跳过不重复下载。
+        if (!projected || !isActionableStatus(projected.status)) return;
+
+        // 优先流转与投影键一致的可操作原记录；若该原记录已处终态，则流转等价组内其他可操作记录，避免非法状态迁移。
+        const exactMatch = group.find(
+          (item) => updateKey(item) === updateKey(selectedRecord) && isActionableStatus(item.status)
+        );
+        const actionableTarget = exactMatch || group.find((item) => isActionableStatus(item.status));
+        if (!actionableTarget) return;
+
+        activeKey = updateKey(actionableTarget);
+        activeRecord = transitionUpdate(actionableTarget, UPDATE_STATUS.DOWNLOADING, {
+          startedAt: new Date().toISOString()
         });
+        latest.updates = latest.updates.map((item) =>
+          updateKey(item) === activeKey ? activeRecord : item
+        );
+      });
+
+      if (!activeRecord) continue;
+      renderAll();
+
+      try {
+        setDownloadProgress(index, selected.length, activeRecord.title, 0, 0);
+        let zipUrl = activeRecord.zipUrl;
+        let nextDownloadPageUrl = activeRecord.downloadPageUrl;
+        if (activeRecord.isCollection) {
+          const sourceAid = String(activeRecord.sourceAid);
+          if (!refreshedCollections.has(sourceAid)) {
+            refreshedCollections.set(sourceAid, resolveDownloadItems({
+              aid: sourceAid,
+              title: activeRecord.comicName,
+              isCollection: true
+            }));
+          }
+          const currentItems = await refreshedCollections.get(sourceAid);
+          const currentItem = currentItems.find(
+            (item) => item.recordKey === activeKey
+          );
+          if (!currentItem) {
+            throw new WnacgParseError("合集下载页中已找不到该子章节，请重新扫描。");
+          }
+          zipUrl = currentItem.zipUrl;
+          nextDownloadPageUrl = currentItem.downloadPageUrl;
+        }
+        if (zipUrl && !isAllowedDownloadUrl(zipUrl)) {
+          throw new WnacgParseError("记录中的合集下载地址不受信任，请重新扫描。");
+        }
+        if (!zipUrl) {
+          const downloadHtml = await fetchText(nextDownloadPageUrl);
+          zipUrl = parseDownloadPageHtml(downloadHtml, {
+            baseUrl: nextDownloadPageUrl
+          });
+        }
+        const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
+        const replacement = activeRecord.replacement;
+        const replacementRootHandle = replacement?.source === "library" ? libraryHandle
+          : replacement?.source === "save" ? directoryHandle : null;
+        const written = await writeZipReplacingArchive({
+          rootHandle: directoryHandle,
+          replacement,
+          replacementRootHandle,
+          comicName: activeRecord.comicName,
+          title: activeRecord.title,
+          aid: activeRecord.aid,
+          response,
+          onProgress: ({ written: bytes, total }) =>
+            setDownloadProgress(index, selected.length, activeRecord.title, bytes, total)
+        });
+        const replacementCleanupError = written.replacementCleanupError
+          ? `旧版 ${replacement.relativePath} 未删除：${readableError(written.replacementCleanupError)}`
+          : null;
+        const finishedAt = new Date().toISOString();
+        const downloadedPatch = {
+          downloadPageUrl: nextDownloadPageUrl,
+          zipUrl,
+          downloadedAt: finishedAt,
+          filePath: written.relativePath,
+          bytesWritten: written.bytesWritten,
+          localCheckedAt: finishedAt,
+          localFilePresent: true,
+          localFilePath: written.relativePath,
+          replacedFilePath: replacement?.relativePath || activeRecord.replacedFilePath || null,
+          replacement: replacementCleanupError ? replacement : null,
+          replacementCleanupError
+        };
+        await commitState((latest) => {
+          latest.updates = latest.updates.map((item) => {
+            if (updateKey(item) === activeKey) {
+              return transitionUpdate(item, UPDATE_STATUS.DOWNLOADED, downloadedPatch);
+            }
+            // 同版本等价组内其他未完成记录同步收敛为已下载，防止界面再次回退显示待处理或失败。
+            if (
+              isSameVersionEquivalentUpdate(item, activeRecord) &&
+              [UPDATE_STATUS.PENDING, UPDATE_STATUS.FAILED, UPDATE_STATUS.DOWNLOADING].includes(item.status)
+            ) {
+              return {
+                ...item,
+                status: UPDATE_STATUS.DOWNLOADED,
+                selected: false,
+                error: null,
+                downloadedAt: finishedAt,
+                filePath: written.relativePath,
+                bytesWritten: written.bytesWritten,
+                localCheckedAt: finishedAt,
+                localFilePresent: true,
+                localFilePath: written.relativePath,
+                replacement: replacementCleanupError ? item.replacement : null,
+                replacementCleanupError
+              };
+            }
+            return item;
+          });
+          addActivity(latest, replacementCleanupError ? "warning" : "success",
+            replacementCleanupError || (replacement
+              ? `已下载无修正版并替换：${replacement.relativePath} → ${written.relativePath}`
+              : `已下载：${written.relativePath}`));
+        });
+        succeeded += 1;
+      } catch (error) {
+        const message = readableError(error);
+        const failedAt = new Date().toISOString();
+        await commitState((latest) => {
+          latest.updates = latest.updates.map((item) =>
+            updateKey(item) === activeKey && item.status === UPDATE_STATUS.DOWNLOADING
+              ? transitionUpdate(item, UPDATE_STATUS.FAILED, { failedAt, error: message })
+              : item
+          );
+          addActivity(latest, "error", `下载失败“${activeRecord.title}”：${message}`);
+        });
+        failed += 1;
       }
-      const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
-      const replacement = record.replacement;
-      const replacementRootHandle = replacement?.source === "library" ? libraryHandle
-        : replacement?.source === "save" ? directoryHandle : null;
-      const written = await writeZipReplacingArchive({
-        rootHandle: directoryHandle,
-        replacement,
-        replacementRootHandle,
-        comicName: record.comicName,
-        title: record.title,
-        aid: record.aid,
-        response,
-        onProgress: ({ written: bytes, total }) =>
-          setDownloadProgress(index, selected.length, record.title, bytes, total)
-      });
-      const replacementCleanupError = written.replacementCleanupError
-        ? `新版已下载，但旧版 ${replacement.relativePath} 删除失败：${readableError(written.replacementCleanupError)}`
-        : null;
-      record = transitionUpdate(record, UPDATE_STATUS.DOWNLOADED, {
-        downloadedAt: new Date().toISOString(),
-        filePath: written.relativePath,
-        bytesWritten: written.bytesWritten,
-        localCheckedAt: new Date().toISOString(),
-        localFilePresent: true,
-        localFilePath: written.relativePath,
-        replacedFilePath: replacement?.relativePath || record.replacedFilePath || null,
-        replacement: replacementCleanupError ? replacement : null,
-        replacementCleanupError
-      });
-      replaceUpdate(record);
-      addActivity(state, replacementCleanupError ? "warning" : "success",
-        replacementCleanupError || (replacement
-          ? `已下载无修正版并替换：${replacement.relativePath} → ${written.relativePath}`
-          : `已下载：${written.relativePath}`));
-      succeeded += 1;
-    } catch (error) {
-      record = transitionUpdate(record, UPDATE_STATUS.FAILED, {
-        failedAt: new Date().toISOString(),
-        error: readableError(error)
-      });
-      replaceUpdate(record);
-      addActivity(state, "error", `下载失败“${record.title}”：${record.error}`);
-      failed += 1;
+      renderAll();
     }
-    await saveAppState(state);
-    renderAll();
+  } finally {
+    // 无论循环内部发生任何同步或异步异常，确保解除忙碌态并处理挂起的外部存储同步。
+    setBusy(false);
   }
 
-  setBusy(false);
   showToast(
     `下载结束：成功 ${succeeded}，失败 ${failed}。`,
     failed > 0 ? "warning" : "success"
-  );
-}
-
-function replaceUpdate(nextRecord) {
-  state.updates = state.updates.map((record) =>
-    updateKey(record) === updateKey(nextRecord) ? nextRecord : record
   );
 }
 
@@ -1615,6 +1818,9 @@ function setBusy(value, message = "") {
   if (!value) {
     renderUpdates();
     renderLastScan();
+    if (pendingExternalSync) {
+      void syncPendingExternalState();
+    }
   }
 }
 
@@ -1652,20 +1858,40 @@ function showToast(message, level = "info") {
 function confirmAction(title, message) {
   const dialog = elements["confirm-dialog"];
   if (!dialog) return Promise.resolve(window.confirm(message));
+  // 防止并发重开叠加监听：先将尚未关闭的旧弹窗按取消态结算。
+  if (activeConfirmAbort) {
+    activeConfirmAbort.abort();
+    activeConfirmAbort = null;
+  }
+  if (dialog.open) dialog.close("cancel");
+
   elements["confirm-title"].textContent = title;
   elements["confirm-message"].textContent = message;
-  dialog.showModal();
+  dialog.returnValue = "";
+
   return new Promise((resolve) => {
-    const finish = (result) => {
-      elements["confirm-cancel"].removeEventListener("click", cancel);
-      elements["confirm-ok"].removeEventListener("click", accept);
-      dialog.close();
+    const controller = new AbortController();
+    const { signal } = controller;
+    let settled = false;
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      if (activeConfirmAbort === controller) activeConfirmAbort = null;
+      controller.abort();
       resolve(result);
     };
-    const cancel = () => finish(false);
-    const accept = () => finish(true);
-    elements["confirm-cancel"].addEventListener("click", cancel, { once: true });
-    elements["confirm-ok"].addEventListener("click", accept, { once: true });
+    const closeWith = (value) => {
+      dialog.returnValue = value;
+      dialog.close(value);
+    };
+    activeConfirmAbort = controller;
+
+    elements["confirm-cancel"]?.addEventListener("click", () => closeWith("cancel"), { signal });
+    elements["confirm-ok"]?.addEventListener("click", () => closeWith("ok"), { signal });
+    // 统一通过原生 <dialog> 的 close 事件结算，彻底消除按 Escape 关闭导致的监听器泄漏。
+    dialog.addEventListener("close", () => settle(dialog.returnValue === "ok"), { signal });
+    signal.addEventListener("abort", () => settle(false), { once: true });
+    dialog.showModal();
   });
 }
 
@@ -1766,8 +1992,7 @@ async function clearActivity() {
   if (busy || state.activity.length === 0) return;
   const confirmed = await confirmAction("清空活动记录", "清空全部活动记录？下载与关注状态不会受到影响。");
   if (!confirmed) return;
-  state.activity = [];
-  await updateAppState((latest) => {
+  await commitState((latest) => {
     latest.activity = [];
   });
   renderAll();

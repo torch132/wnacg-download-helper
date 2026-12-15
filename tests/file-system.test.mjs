@@ -10,15 +10,35 @@ const fileSystem = await import(
   `data:text/javascript;base64,${Buffer.from(fileSystemSource).toString("base64")}`
 );
 
+// 最小合法 ZIP（含名为 a 的 0 字节文件）：本地头 + 中央目录 + EOCD。
+const VALID_ZIP_BYTES = Uint8Array.from(Buffer.from(
+  "504b0304140000000000000021000000000000000000000000000100000061" +
+  "504b010214001400000000000000210000000000000000000000000001000000000000000000000000000000000061" +
+  "504b050600000000010001002f0000001f0000000000",
+  "hex"
+));
+// 仅含 EOCD、0 个文件条目的空 ZIP。
+const EMPTY_ZIP_BYTES = Uint8Array.from(Buffer.from(
+  "504b03041400000000000000210000000000000000000000000000000000" +
+  "504b05060000000000000000000000001e0000000000",
+  "hex"
+));
+
 function zipFile(name, bytes = [0x50, 0x4b, 0x03, 0x04, 1]) {
+  const data = Uint8Array.from(bytes);
   return {
     kind: "file",
     name,
     async getFile() {
       return {
-        size: bytes.length,
-        slice() {
-          return { async arrayBuffer() { return Uint8Array.from(bytes).buffer; } };
+        size: data.length,
+        slice(start = 0, end = data.length) {
+          const part = data.subarray(start, end);
+          return {
+            async arrayBuffer() {
+              return part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength);
+            }
+          };
         }
       };
     }
@@ -129,8 +149,8 @@ test("替换候选保留授权根目录来源，双根同名时不猜测删除�
   ), null, "两个授权根目录均有旧 ZIP 时必须停止自动删除");
 });
 
-test("新版 ZIP 写入成功后仅删除原 ZIP；下载不完整或源文件变化均保留原件", async () => {
-  const files = new Map([["作品 33-55話.zip", Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 1])]]);
+test("新版 ZIP 写入成功后仅删除原 ZIP；下载不完整、归档损坏或源文件变化均保留原件", async () => {
+  const files = new Map([["作品 33-55話.zip", Uint8Array.from(VALID_ZIP_BYTES)]]);
   const removed = [];
   const directory = {
     async *values() {
@@ -144,9 +164,17 @@ test("新版 ZIP 写入成功后仅删除原 ZIP；下载不完整或源文件�
       return {
         async getFile() {
           const bytes = files.get(name);
-          return { size: bytes.length, slice() {
-            return { async arrayBuffer() { return bytes.buffer; } };
-          } };
+          return {
+            size: bytes.length,
+            slice(start = 0, end = bytes.length) {
+              const part = bytes.subarray(start, end);
+              return {
+                async arrayBuffer() {
+                  return part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength);
+                }
+              };
+            }
+          };
         },
         async createWritable() {
           let chunks = [];
@@ -169,7 +197,7 @@ test("新版 ZIP 写入成功后仅删除原 ZIP；下载不完整或源文件�
   const makeResponse = (bytes, expected) => ({
     ok: true,
     headers: { get(key) { return key === "content-type" ? "application/zip"
-      : key === "content-length" ? String(expected) : null; } },
+      : key === "content-length" && expected != null ? String(expected) : null; } },
     body: new ReadableStream({ start(controller) {
       controller.enqueue(Uint8Array.from(bytes));
       controller.close();
@@ -183,21 +211,66 @@ test("新版 ZIP 写入成功后仅删除原 ZIP；下载不完整或源文件�
   assert.ok(files.has(old.fileName));
   assert.deepEqual(removed, []);
 
-  files.set(old.fileName, Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 1, 2]));
+  // 仅含 4 字节 ZIP 签名（无论是否声明 Content-Length）均不得删除旧版 ZIP。
+  const broken4WithLen = await fileSystem.writeZipReplacingArchive({
+    rootHandle: root, comicName: "作品", title: "作品 33-55話 [無修正]",
+    aid: "123", response: makeResponse([0x50, 0x4b, 0x03, 0x04], 4),
+    replacement: old, replacementRootHandle: root
+  });
+  assert.ok(broken4WithLen.replacementCleanupError instanceof Error);
+  assert.match(broken4WithLen.replacementCleanupError.message, /EOCD|结构|过小/u);
+  assert.ok(files.has(old.fileName), "4 字节坏 ZIP 绝不能触发删除旧版 ZIP");
+  assert.deepEqual(removed, []);
+
+  const broken4NoLen = await fileSystem.writeZipReplacingArchive({
+    rootHandle: root, comicName: "作品", title: "作品 33-55話 [無修正]",
+    aid: "123", response: makeResponse([0x50, 0x4b, 0x03, 0x04], null),
+    replacement: old, replacementRootHandle: root
+  });
+  assert.ok(broken4NoLen.replacementCleanupError instanceof Error);
+  assert.ok(files.has(old.fileName), "无长度的 4 字节坏 ZIP 绝不能触发删除旧版 ZIP");
+
+  // 0 个文件条目的空 ZIP 也不得删除旧版 ZIP。
+  const emptyArchive = await fileSystem.writeZipReplacingArchive({
+    rootHandle: root, comicName: "作品", title: "作品 33-55話 [無修正]",
+    aid: "123", response: makeResponse(EMPTY_ZIP_BYTES, EMPTY_ZIP_BYTES.length),
+    replacement: old, replacementRootHandle: root
+  });
+  assert.ok(emptyArchive.replacementCleanupError instanceof Error);
+  assert.match(emptyArchive.replacementCleanupError.message, /不包含任何条目|中央目录/u);
+  assert.ok(files.has(old.fileName));
+
+  // 原文件在删除前发生变化，保留原件。
+  files.set(old.fileName, Uint8Array.from([...VALID_ZIP_BYTES, 0]));
   const written = await fileSystem.writeZipReplacingArchive({
     rootHandle: root, comicName: "作品", title: "作品 33-55話 [無修正]",
-    aid: "123", response: makeResponse([0x50, 0x4b, 0x03, 0x04, 2], 5),
+    aid: "123", response: makeResponse(VALID_ZIP_BYTES, VALID_ZIP_BYTES.length),
     replacement: old, replacementRootHandle: root
   });
   assert.match(written.replacementCleanupError.message, /已变化/);
   assert.ok(files.has(old.fileName), "旧文件在下载或安全核验失败时必须保留");
   assert.ok(files.has(written.fileName));
-  files.set(old.fileName, Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 1]));
+
+  files.set(old.fileName, Uint8Array.from(VALID_ZIP_BYTES));
   await assert.rejects(fileSystem.removeLocalArchive(root, { ...old, lastModified: 123 }),
     /已变化/, "同尺寸但修改时间变化也不能删除");
+
+  // 跨块分片（1B + 1B + 2B + 余下合法 ZIP）通过完整结构校验后才安全删除旧版。
+  const chunkedResponse = {
+    ok: true,
+    headers: { get(key) { return key === "content-type" ? "application/zip"
+      : key === "content-length" ? String(VALID_ZIP_BYTES.length) : null; } },
+    body: new ReadableStream({ start(controller) {
+      controller.enqueue(VALID_ZIP_BYTES.subarray(0, 1));
+      controller.enqueue(VALID_ZIP_BYTES.subarray(1, 2));
+      controller.enqueue(VALID_ZIP_BYTES.subarray(2, 4));
+      controller.enqueue(VALID_ZIP_BYTES.subarray(4));
+      controller.close();
+    } })
+  };
   const replaced = await fileSystem.writeZipReplacingArchive({
     rootHandle: root, comicName: "作品", title: "作品 33-55話 [無修正]",
-    aid: "123", response: makeResponse([0x50, 0x4b, 0x03, 0x04, 3], 5),
+    aid: "123", response: chunkedResponse,
     replacement: old, replacementRootHandle: root
   });
   assert.equal(replaced.replacementCleanupError, null);

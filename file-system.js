@@ -1,10 +1,14 @@
 import {
   extractChapterLabel,
+  hasZipLocalFileHeader,
   hasZipSignature,
   normalizeTitle,
   parseUncensoredVersion,
+  parseZip64EndOfCentralDirectory,
+  parseZipEndOfCentralDirectory,
   sanitizeFileName,
-  truncateUtf8
+  truncateUtf8,
+  validateZipCentralDirectory
 } from "./core.js";
 
 const DB_NAME = "wnacg-directory-access";
@@ -286,7 +290,48 @@ async function chooseAvailableName(directory, title, aid) {
   throw new Error("无法生成不重复的文件名。");
 }
 
-export async function writeZipResponse({
+const MAX_ZIP_EOCD_SCAN_BYTES = 65_577;
+
+/**
+ * 校验已落盘的 ZIP 文件结构完整性（EOCD、中央目录及至少一个有效文件条目）。
+ * 仅在无法读取或结构不完整时抛出带中文原因的错误，绝不修改目标文件。
+ */
+export async function verifyWrittenZipIntegrity(fileHandle) {
+  if (!fileHandle || typeof fileHandle.getFile !== "function") {
+    throw new Error("无法读取已写入的 ZIP 文件，无法确认归档完整。");
+  }
+  const file = await fileHandle.getFile();
+  const totalSize = Number(file?.size);
+  if (!Number.isSafeInteger(totalSize) || totalSize < 22) {
+    throw new Error("新版 ZIP 文件过小，缺少中央目录结束记录（EOCD）。");
+  }
+  const tailStart = Math.max(0, totalSize - MAX_ZIP_EOCD_SCAN_BYTES);
+  const tailBytes = new Uint8Array(await file.slice(tailStart, totalSize).arrayBuffer());
+  let meta = parseZipEndOfCentralDirectory(tailBytes, tailStart, totalSize);
+  if (meta.isZip64) {
+    const zip64End = Math.min(totalSize, meta.zip64EocdOffset + 56);
+    const zip64Bytes = new Uint8Array(await file.slice(meta.zip64EocdOffset, zip64End).arrayBuffer());
+    meta = parseZip64EndOfCentralDirectory(zip64Bytes, meta.zip64EocdOffset);
+  }
+  if (meta.cdSize <= 0 || meta.cdOffset < 0 || meta.cdOffset + meta.cdSize > meta.eocdAbsOffset) {
+    throw new Error("新版 ZIP 中央目录范围无效或超出文件边界。");
+  }
+  const cdBytes = new Uint8Array(
+    await file.slice(meta.cdOffset, meta.cdOffset + meta.cdSize).arrayBuffer()
+  );
+  const validated = validateZipCentralDirectory(cdBytes, meta.totalEntries, meta.cdOffset);
+  if (validated.firstLocalHeaderOffset !== null) {
+    const headerBytes = new Uint8Array(
+      await file.slice(validated.firstLocalHeaderOffset, validated.firstLocalHeaderOffset + 4).arrayBuffer()
+    );
+    if (!hasZipLocalFileHeader(headerBytes)) {
+      throw new Error("新版 ZIP 首条目缺少有效本地文件头（PK\\x03\\x04）。");
+    }
+  }
+  return validated;
+}
+
+async function writeZipResponseWithHandle({
   rootHandle,
   comicName,
   title,
@@ -306,10 +351,34 @@ export async function writeZipResponse({
   }
 
   const reader = response.body.getReader();
-  const firstRead = await reader.read();
-  if (firstRead.done || !hasZipSignature(firstRead.value)) {
+  // 响应流首块可能不足 4 字节，需跨块收集前 4 字节确认完整本地文件头 PK\x03\x04 后再建文件。
+  const initialChunks = [];
+  let initialBytes = 0;
+  try {
+    while (initialBytes < 4) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value?.byteLength) {
+        initialChunks.push(value);
+        initialBytes += value.byteLength;
+      }
+    }
+  } catch (error) {
     reader.releaseLock();
-    throw new Error("下载内容缺少 ZIP 文件头，已停止写入。");
+    throw error;
+  }
+
+  const header = new Uint8Array(Math.min(initialBytes, 4));
+  let headerOffset = 0;
+  for (const chunk of initialChunks) {
+    const take = Math.min(chunk.byteLength, 4 - headerOffset);
+    header.set(chunk.subarray(0, take), headerOffset);
+    headerOffset += take;
+    if (headerOffset >= 4) break;
+  }
+  if (header.byteLength < 4 || !hasZipLocalFileHeader(header)) {
+    reader.releaseLock();
+    throw new Error("下载内容缺少有效 ZIP 文件头，已停止写入。");
   }
 
   const directoryName = sanitizeFileName(comicName) || `漫画-${aid}`;
@@ -321,9 +390,11 @@ export async function writeZipResponse({
   let written = 0;
 
   try {
-    await writable.write(firstRead.value);
-    written += firstRead.value.byteLength;
-    onProgress?.({ written, total });
+    for (const chunk of initialChunks) {
+      await writable.write(chunk);
+      written += chunk.byteLength;
+      onProgress?.({ written, total });
+    }
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -345,14 +416,22 @@ export async function writeZipResponse({
   return {
     fileName,
     relativePath: `${directoryName}/${fileName}`,
-    bytesWritten: written
+    bytesWritten: written,
+    fileHandle
   };
 }
 
+export async function writeZipResponse(options) {
+  const { fileHandle: _fileHandle, ...result } = await writeZipResponseWithHandle(options);
+  return result;
+}
+
 export async function writeZipReplacingArchive({ replacement, replacementRootHandle, ...download }) {
-  const written = await writeZipResponse(download);
+  const { fileHandle, ...written } = await writeZipResponseWithHandle(download);
   if (!replacement) return { ...written, replacementCleanupError: null };
   try {
+    // 执行自动删除本地旧版前，必须证实已落盘的新版 ZIP 拥有完整 EOCD 与有效文件条目。
+    await verifyWrittenZipIntegrity(fileHandle);
     await removeLocalArchive(replacementRootHandle, replacement);
     return { ...written, replacementCleanupError: null };
   } catch (error) {

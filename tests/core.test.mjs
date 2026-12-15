@@ -690,3 +690,69 @@ test("系列标签页的全部话数都能进入首次候选队列", () => {
   assert.equal(result.added.length, 10);
   assert.deepEqual(result.added.map((item) => item.aid), albums.map((item) => item.aid));
 });
+
+test("无修正洗版被忽略后扫描不复活，已有待处理项保留原勾选状态", () => {
+  const watch = { id: "w-unc", prefix: "作品", enabled: true };
+  const replacement = {
+    fileName: "作品 33-55話.zip",
+    relativePath: "作品/作品 33-55話.zip",
+    size: 100,
+    source: "library",
+  };
+  const ignored = {
+    aid: "500",
+    recordKey: "album:500",
+    watchId: "w-unc",
+    comicName: "作品",
+    title: "作品 33-55話 [無修正]",
+    status: core.UPDATE_STATUS.IGNORED,
+    selected: false,
+    ignoredAt: "2026-10-05T00:00:00.000Z",
+  };
+  const uncheckedPending = {
+    aid: "501",
+    recordKey: "album:501",
+    watchId: "w-unc",
+    comicName: "作品",
+    title: "作品 34-35話 [無修正]",
+    status: core.UPDATE_STATUS.PENDING,
+    selected: false,
+  };
+  const res = core.createUpdateCandidates({
+    albums: [
+      { aid: "500", title: "作品 33-55話 [無修正]", url: "https://www.wnacg.com/photos-index-aid-500.html" },
+      { aid: "501", title: "作品 34-35話 [無修正]", url: "https://www.wnacg.com/photos-index-aid-501.html" },
+    ],
+    watchItems: [watch],
+    existingRecords: [ignored, uncheckedPending],
+    findLocalArchive: () => null,
+    findLocalReplacement: () => replacement,
+  });
+  assert.equal(res.records[0].status, core.UPDATE_STATUS.IGNORED);
+  assert.equal(res.records[0].selected, false);
+  assert.equal(res.records[1].status, core.UPDATE_STATUS.PENDING);
+  assert.equal(res.records[1].selected, false, "已有待处理项应保留用户取消勾选的状态");
+});
+
+test("isSameVersionEquivalentUpdate 按同漫画同版本归组，不混同普通版与无修正版", () => {
+  const albumNormal = {
+    aid: "388404",
+    recordKey: "album:388404",
+    comicName: "砲友滿屋",
+    title: "砲友滿屋 18-19話",
+  };
+  const bundleNormal = {
+    aid: "388404",
+    downloadAid: "388404",
+    sourceAid: "390062",
+    recordKey: "bundle:390062:388404",
+    comicName: "砲友滿屋",
+    title: "砲友滿屋 18-19話",
+  };
+  const bundleUncensored = {
+    ...bundleNormal,
+    title: "砲友滿屋 18-19話 [無修正]",
+  };
+  assert.equal(core.isSameVersionEquivalentUpdate(albumNormal, bundleNormal), true);
+  assert.equal(core.isSameVersionEquivalentUpdate(albumNormal, bundleUncensored), false);
+});

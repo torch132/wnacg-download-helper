@@ -1,0 +1,711 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { test } from "node:test";
+
+const APP_HTML = await readFile(new URL("../app.html", import.meta.url), "utf8");
+const STORAGE_KEY = "wnacgStateV1";
+const SITE = "https://www.wnacg.com";
+const DL_HOST = "https://dl1.wn01.download";
+const VALID_ZIP = Buffer.from(
+  "504b0304140000000000000021000000000000000000000000000100000061" +
+  "504b010214001400000000000000210000000000000000000000000001000000000000000000000000000000000061" +
+  "504b050600000000010001002f0000001f0000000000",
+  "hex"
+);
+
+class MockClassList {
+  #set = new Set();
+  add(...names) { for (const name of names) this.#set.add(name); }
+  remove(...names) { for (const name of names) this.#set.delete(name); }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this.#set.has(name)) { this.#set.delete(name); return false; }
+      this.#set.add(name);
+      return true;
+    }
+    if (force) this.#set.add(name);
+    else this.#set.delete(name);
+    return Boolean(force);
+  }
+  contains(name) { return this.#set.has(name); }
+  setFromString(value) {
+    this.#set = new Set(String(value || "").split(/\s+/u).filter(Boolean));
+  }
+  toString() { return [...this.#set].join(" "); }
+}
+
+class MockElement {
+  constructor(tagName = "div") {
+    this.tagName = tagName.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.style = {};
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this.classList = new MockClassList();
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.indeterminate = false;
+    this.textContent = "";
+    this.open = false;
+    this.returnValue = "";
+  }
+  get className() { return this.classList.toString(); }
+  set className(val) { this.classList.setFromString(val); }
+  setAttribute(name, value) { this.attrs.set(name, String(value)); }
+  getAttribute(name) { return this.attrs.get(name) ?? null; }
+  removeAttribute(name) { this.attrs.delete(name); }
+  toggleAttribute(name, force) {
+    const on = force === undefined ? !this.attrs.has(name) : Boolean(force);
+    if (on) this.attrs.set(name, "");
+    else this.attrs.delete(name);
+    if (name === "hidden") this.hidden = on;
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node && typeof node === "object") node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const child of this.children) {
+      if (child && typeof child === "object") child.parentNode = null;
+    }
+    this.children = [];
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+  }
+  contains(node) {
+    if (node === this) return true;
+    return this.children.some((child) => child?.contains?.(node));
+  }
+  matchesSelector(selector) {
+    if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
+    const attrMatch = selector.match(/^(\w+)?\[([^=\]]+)="([^"]+)"\]$/u);
+    if (attrMatch) {
+      const [, tag, attr, val] = attrMatch;
+      if (tag && this.tagName !== tag.toUpperCase()) return false;
+      if (attr.startsWith("data-")) {
+        const key = attr.slice(5).replace(/-([a-z])/gu, (_, c) => c.toUpperCase());
+        return this.dataset[key] === val;
+      }
+      return this.getAttribute(attr) === val;
+    }
+    const bareAttr = selector.match(/^(\w+)?\[([^\]]+)\]$/u);
+    if (bareAttr) {
+      const [, tag, attr] = bareAttr;
+      if (tag && this.tagName !== tag.toUpperCase()) return false;
+      if (attr.startsWith("data-")) {
+        const key = attr.slice(5).replace(/-([a-z])/gu, (_, c) => c.toUpperCase());
+        return key in this.dataset;
+      }
+      return this.attrs.has(attr);
+    }
+    return this.tagName === selector.toUpperCase();
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matchesSelector?.(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelector(selector) {
+    for (const child of this.children) {
+      if (child?.matchesSelector?.(selector)) return child;
+      const found = child?.querySelector?.(selector);
+      if (found) return found;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    for (const child of this.children) {
+      if (child?.matchesSelector?.(selector)) out.push(child);
+      if (child?.querySelectorAll) out.push(...child.querySelectorAll(selector));
+    }
+    return out;
+  }
+  addEventListener(type, fn, opts) {
+    if (opts?.signal?.aborted) return;
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    const entry = { fn, once: Boolean(opts?.once) };
+    this.listeners.get(type).add(entry);
+    opts?.signal?.addEventListener?.("abort", () => {
+      this.listeners.get(type)?.delete(entry);
+    }, { once: true });
+  }
+  removeEventListener(type, fn) {
+    for (const entry of this.listeners.get(type) || []) {
+      if (entry.fn === fn) this.listeners.get(type).delete(entry);
+    }
+  }
+  listenerCount(type) {
+    return this.listeners.get(type)?.size || 0;
+  }
+  fire(type, props = {}) {
+    const entries = [...(this.listeners.get(type) || [])];
+    let lastResult;
+    for (const entry of entries) {
+      if (entry.once) this.listeners.get(type).delete(entry);
+      lastResult = entry.fn({
+        target: this,
+        currentTarget: this,
+        preventDefault() {},
+        ...props
+      });
+    }
+    return lastResult;
+  }
+  reset() {
+    for (const child of this.querySelectorAll("input")) child.value = "";
+  }
+  focus() {}
+  showModal() { this.open = true; }
+  close(value) {
+    if (value !== undefined) this.returnValue = String(value);
+    if (!this.open) return;
+    this.open = false;
+    this.fire("close");
+  }
+  pressEscape() {
+    this.fire("cancel");
+    this.close();
+  }
+}
+
+function makeMemoryFolder(files = new Map()) {
+  return {
+    files,
+    async getFileHandle(name, opts) {
+      if (!files.has(name)) {
+        if (!opts?.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+        files.set(name, new Uint8Array());
+      }
+      return {
+        name,
+        kind: "file",
+        async getFile() {
+          const data = files.get(name);
+          return {
+            size: data.length,
+            lastModified: 100,
+            slice(start = 0, end = data.length) {
+              const part = data.subarray(start, end);
+              return {
+                async arrayBuffer() {
+                  return part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength);
+                }
+              };
+            }
+          };
+        },
+        async createWritable() {
+          const chunks = [];
+          return {
+            async write(bytes) { chunks.push(Uint8Array.from(bytes)); },
+            async close() { files.set(name, Uint8Array.from(chunks.flatMap((c) => [...c]))); },
+            async abort() {}
+          };
+        }
+      };
+    },
+    async *values() {
+      for (const name of files.keys()) yield await this.getFileHandle(name, { create: false });
+    },
+    async removeEntry(name) { files.delete(name); }
+  };
+}
+
+function makeRootDir(name, folders = new Map()) {
+  return {
+    name,
+    async queryPermission() { return "granted"; },
+    async requestPermission() { return "granted"; },
+    async getDirectoryHandle(folderName, opts) {
+      if (!folders.has(folderName)) {
+        if (!opts?.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+        folders.set(folderName, makeMemoryFolder());
+      }
+      return folders.get(folderName);
+    }
+  };
+}
+
+let instanceCounter = 0;
+
+async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = null, library = null } = {}) {
+  let local = {
+    version: 1,
+    watches: [],
+    updates: [],
+    quickDownloads: [],
+    activity: [],
+    lastScanAt: null,
+    ...structuredClone(initial)
+  };
+  let lockTail = Promise.resolve();
+  const storageListeners = new Set();
+  const visits = [];
+  const saveRoot = makeRootDir("保存目录");
+
+  const dom = new MockElement("document");
+  dom.body = new MockElement("body");
+  const elementMap = new Map(
+    [...APP_HTML.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/gu)]
+      .map(([, tag, id]) => [id, new MockElement(tag)])
+  );
+  dom.getElementById = (id) => elementMap.get(id) || null;
+  dom.querySelector = () => null;
+  dom.querySelectorAll = () => [];
+  dom.createElement = (tag) => new MockElement(tag);
+  dom.createElementNS = (_ns, tag) => new MockElement(tag);
+  dom.createTextNode = (text) => ({ textContent: String(text) });
+
+  const original = {
+    document: globalThis.document,
+    chrome: globalThis.chrome,
+    fetch: globalThis.fetch,
+    indexedDB: globalThis.indexedDB,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    setTimeout: globalThis.setTimeout
+  };
+
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    const timer = original.setTimeout(fn, delay, ...args);
+    if (delay >= 1000) timer.unref?.();
+    return timer;
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      locks: {
+        request(_name, op) {
+          const next = lockTail.then(op);
+          lockTail = next.catch(() => {});
+          return next;
+        }
+      }
+    }
+  });
+  globalThis.document = dom;
+  globalThis.indexedDB = {
+    open() {
+      const req = {
+        result: {
+          close() {},
+          transaction() {
+            return {
+              objectStore() {
+                return {
+                  get(key) {
+                    const r = { result: key === "download-root" ? saveRoot : library };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  }
+                };
+              }
+            };
+          }
+        }
+      };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    }
+  };
+  globalThis.fetch = async (url) => {
+    visits.push(String(url));
+    if (mockFetch) return mockFetch(String(url));
+    return new Response(VALID_ZIP, {
+      headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+    });
+  };
+  const emitStorageChange = (oldValue, newValue) => {
+    for (const listener of storageListeners) {
+      listener({ [STORAGE_KEY]: { oldValue: structuredClone(oldValue), newValue: structuredClone(newValue) } }, "local");
+    }
+  };
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get() { return { [STORAGE_KEY]: structuredClone(local) }; },
+        async set(value) {
+          const prev = local;
+          local = structuredClone(value[STORAGE_KEY]);
+          emitStorageChange(prev, local);
+        }
+      },
+      onChanged: {
+        addListener(fn) { storageListeners.add(fn); }
+      }
+    },
+    tabs: { async query() { return [{ id: 1 }]; } },
+    scripting: { async executeScript() { return [{ result: snapshot }]; } }
+  };
+
+  const appUrl = `${new URL("../app.js", import.meta.url).href}?test=${++instanceCounter}`;
+  await import(appUrl);
+  await dom.fire("DOMContentLoaded");
+
+  return {
+    id: (name) => elementMap.get(name),
+    visits,
+    saveRoot,
+    state: () => structuredClone(local),
+    async externalWrite(mutator) {
+      await globalThis.navigator.locks.request("wnacg-state-write", async () => {
+        const prev = structuredClone(local);
+        const next = structuredClone(local);
+        await mutator(next);
+        local = next;
+        emitStorageChange(prev, next);
+      });
+    },
+    async flush() {
+      await lockTail;
+      await setImmediate();
+      await lockTail;
+      await setImmediate();
+    },
+    cleanup() {
+      globalThis.document = original.document;
+      globalThis.chrome = original.chrome;
+      globalThis.fetch = original.fetch;
+      globalThis.indexedDB = original.indexedDB;
+      globalThis.setTimeout = original.setTimeout;
+      if (original.navigator) {
+        Object.defineProperty(globalThis, "navigator", original.navigator);
+      }
+    }
+  };
+}
+
+function makeChapter(aid, overrides = {}) {
+  return {
+    aid: String(aid),
+    downloadAid: String(aid),
+    sourceAid: String(aid),
+    recordKey: `album:${aid}`,
+    watchId: "w1",
+    comicName: "样本漫画",
+    title: `样本漫画 ${aid}話`,
+    sourceUrl: `${SITE}/photos-index-aid-${aid}.html`,
+    downloadPageUrl: `${SITE}/download-index-aid-${aid}.html`,
+    zipUrl: `${DL_HOST}/${aid}.zip`,
+    status: "pending",
+    selected: true,
+    detectedAt: "2026-10-01T00:00:00.000Z",
+    ...overrides
+  };
+}
+
+test("侧栏与后台交错写入不回滚 downloaded，且通过 storage.onChanged 实时同步", async () => {
+  const env = await createSidePanelEnv({
+    initial: {
+      watches: [{ id: "w1", prefix: "样本漫画", enabled: true }],
+      updates: [makeChapter("101", { status: "pending", selected: true })]
+    }
+  });
+  try {
+    // 1. 模拟后台一键下载将 101 标记为 downloaded，不触发侧栏 reload
+    await env.externalWrite((latest) => {
+      latest.updates[0].status = "downloaded";
+      latest.updates[0].selected = false;
+      latest.updates[0].filePath = "样本漫画/样本漫画 101話.zip";
+      latest.quickDownloads.push({ aid: "101", status: "downloaded" });
+    });
+    await env.flush();
+    // 闲时通过 storage.onChanged 同步后，待处理计数归零
+    assert.equal(env.id("pending-count").textContent, 0);
+
+    // 2. 侧栏随后停用关注开关，绝不能把后台写入的 downloaded 回滚回 pending
+    const toggle = env.id("watch-list").querySelector('input[data-action="toggle"]');
+    toggle.checked = false;
+    env.id("watch-list").fire("change", { target: toggle });
+    await env.flush();
+
+    const persisted = env.state();
+    assert.equal(persisted.watches[0].enabled, false);
+    assert.equal(persisted.updates[0].status, "downloaded");
+    assert.equal(persisted.updates[0].filePath, "样本漫画/样本漫画 101話.zip");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("侧栏在陈旧勾选触发前后台已完成下载时，不覆盖后台终态", async () => {
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: [makeChapter("102", { status: "pending", selected: true })]
+    }
+  });
+  try {
+    const checkbox = env.id("updates-list").querySelector(".update-checkbox");
+    // 后台抢先写为 downloaded（假设还未触发或正并发）
+    await env.externalWrite((latest) => {
+      latest.updates[0].status = "downloaded";
+      latest.updates[0].selected = false;
+      latest.updates[0].filePath = "样本漫画/样本漫画 102話.zip";
+    });
+    // 侧栏用旧 checkbox 节点触发取消勾选
+    checkbox.checked = false;
+    env.id("updates-list").fire("change", { target: checkbox });
+    await env.flush();
+
+    assert.equal(env.state().updates[0].status, "downloaded");
+    assert.equal(env.state().updates[0].selected, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("等价章节组同步取消勾选、忽略不复活，且 bundle 为 downloaded 时下载 album 不锁死 busy", async () => {
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: [
+        makeChapter("388404", {
+          recordKey: "album:388404",
+          comicName: "砲友滿屋",
+          title: "砲友滿屋 18-19話",
+          status: "failed",
+          selected: true
+        }),
+        makeChapter("388404", {
+          recordKey: "bundle:390062:388404",
+          sourceAid: "390062",
+          isCollection: true,
+          comicName: "砲友滿屋",
+          title: "砲友滿屋 18-19話",
+          status: "pending",
+          selected: true
+        })
+      ]
+    }
+  });
+  try {
+    // 2a: 取消勾选投影行，两条等价记录同步 selected=false
+    const checkbox = env.id("updates-list").querySelector(".update-checkbox");
+    assert.equal(checkbox.dataset.recordKey, "bundle:390062:388404");
+    checkbox.checked = false;
+    env.id("updates-list").fire("change", { target: checkbox });
+    await env.flush();
+    assert.deepEqual(env.state().updates.map((u) => u.selected), [false, false]);
+
+    // 重新全选后再忽略：确认弹窗点击 ok 后两条原始记录均为 ignored，不会复活
+    const selectAll = env.id("select-all-updates");
+    selectAll.checked = true;
+    selectAll.fire("change");
+    await env.flush();
+    assert.deepEqual(env.state().updates.map((u) => u.selected), [true, true]);
+
+    const ignorePromise = env.id("ignore-selected-btn").fire("click");
+    env.id("confirm-ok").fire("click");
+    await ignorePromise;
+    await env.flush();
+    assert.deepEqual(env.state().updates.map((u) => u.status), ["ignored", "ignored"]);
+    assert.equal(env.id("pending-count").textContent, 0);
+  } finally {
+    env.cleanup();
+  }
+
+  // 2b: album 带 localCheckedAt 为 pending，bundle 为未核查 downloaded -> 点击下载安全流转 album 且不锁死 busy
+  const env2b = await createSidePanelEnv({
+    initial: {
+      updates: [
+        makeChapter("388405", {
+          recordKey: "album:388405",
+          comicName: "砲友滿屋",
+          title: "砲友滿屋 20話",
+          status: "pending",
+          selected: true,
+          localCheckedAt: "2026-10-01T00:00:00.000Z",
+          localFilePresent: false
+        }),
+        makeChapter("388405", {
+          recordKey: "bundle:390062:388405",
+          sourceAid: "390062",
+          isCollection: true,
+          comicName: "砲友滿屋",
+          title: "砲友滿屋 20話",
+          status: "downloaded",
+          selected: false
+        })
+      ]
+    }
+  });
+  try {
+    await env2b.id("download-selected-btn").fire("click");
+    await env2b.flush();
+    assert.equal(env2b.state().updates[0].status, "downloaded");
+    assert.equal(env2b.id("scan-btn-label").textContent, "检查更新", "busy 必须已正确解除");
+  } finally {
+    env2b.cleanup();
+  }
+});
+
+test("confirmAction 按 Escape 关闭后不泄漏监听器，后续确认清空日志不误删关注项", async () => {
+  const env = await createSidePanelEnv({
+    initial: {
+      watches: [{ id: "w-a", prefix: "关注A", enabled: true }],
+      activity: [{ id: "act-1", level: "info", message: "测试日志", createdAt: "2026-10-01T00:00:00.000Z" }]
+    }
+  });
+  try {
+    const deleteBtn = env.id("watch-list").querySelector('button[data-action="delete"]');
+    env.id("watch-list").fire("click", { target: deleteBtn });
+    const dialog = env.id("confirm-dialog");
+    assert.equal(dialog.open, true);
+
+    // 按 Escape 关闭确认框
+    dialog.pressEscape();
+    await env.flush();
+    assert.equal(dialog.open, false);
+    assert.equal(env.id("confirm-ok").listenerCount("click"), 0, "Escape 后不得残留旧监听器");
+
+    // 稍后点击「清空活动记录」并点击「确认」
+    const clearPromise = env.id("clear-activity-btn").fire("click");
+    assert.equal(dialog.open, true);
+    env.id("confirm-ok").fire("click");
+    await clearPromise;
+    await env.flush();
+
+    assert.equal(env.state().activity.length, 0, "活动记录已清空");
+    assert.equal(env.state().watches.length, 1, "先前按 Escape 取消删除的关注 A 绝不能被误删");
+    assert.equal(env.state().watches[0].id, "w-a");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("retryFailed 仅下载失败项，不改动也不顺带下载已勾选的待处理项", async () => {
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: [
+        makeChapter("201", { status: "failed", selected: false, error: "HTTP 503" }),
+        makeChapter("202", { status: "pending", selected: true })
+      ]
+    }
+  });
+  try {
+    assert.equal(env.id("retry-failed-label").textContent, "重试 1");
+    await env.id("retry-failed-btn").fire("click");
+    await env.flush();
+
+    assert.deepEqual(env.visits, [`${DL_HOST}/201.zip`]);
+    const updates = env.state().updates;
+    assert.equal(updates[0].status, "downloaded");
+    assert.equal(updates[1].status, "pending", "未请求重试的待处理项必须保持 pending");
+    assert.equal(updates[1].selected, true, "待处理项原有勾选态必须保留");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("deleteWatch 仅移除该关注下未完成记录，保留 downloaded 与 ignored 历史", async () => {
+  const env = await createSidePanelEnv({
+    initial: {
+      watches: [{ id: "w1", prefix: "样本漫画", enabled: true }],
+      updates: [
+        makeChapter("301", { watchId: "w1", status: "pending", selected: true }),
+        makeChapter("302", { watchId: "w1", status: "failed", selected: true }),
+        makeChapter("303", { watchId: "w1", status: "downloaded", selected: false }),
+        makeChapter("304", { watchId: "w1", status: "ignored", selected: false })
+      ]
+    }
+  });
+  try {
+    const deleteBtn = env.id("watch-list").querySelector('button[data-action="delete"]');
+    env.id("watch-list").fire("click", { target: deleteBtn });
+    env.id("confirm-ok").fire("click");
+    await env.flush();
+
+    assert.equal(env.state().watches.length, 0);
+    assert.deepEqual(
+      env.state().updates.map((u) => [u.aid, u.status]),
+      [["303", "downloaded"], ["304", "ignored"]]
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("无修正洗版被忽略后，启动刷新本地漫画库索引也不会复活", async () => {
+  const oldFolder = makeMemoryFolder(new Map([["作品 1話.zip", new Uint8Array(VALID_ZIP)]]));
+  const libRoot = makeRootDir("漫画库", new Map([["作品", oldFolder]]));
+  const env = await createSidePanelEnv({
+    library: libRoot,
+    initial: {
+      watches: [{ id: "w-unc", prefix: "作品", enabled: true }],
+      updates: [
+        makeChapter("601", {
+          watchId: "w-unc",
+          comicName: "作品",
+          title: "作品 1話 [無修正]",
+          status: "ignored",
+          selected: false
+        })
+      ]
+    }
+  });
+  try {
+    await env.flush();
+    assert.equal(env.state().updates[0].status, "ignored");
+    assert.equal(env.state().updates[0].selected, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("侧栏忙碌下载期间收到外部存储更新，在任务结束后自动重读同步", async () => {
+  let releaseFetch;
+  const fetchStarted = new Promise((resolve) => {
+    releaseFetch = resolve;
+  });
+  let finishFetch;
+  const fetchGate = new Promise((resolve) => {
+    finishFetch = resolve;
+  });
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: [
+        makeChapter("701", { status: "pending", selected: true }),
+        makeChapter("702", { status: "pending", selected: false })
+      ]
+    },
+    mockFetch: async () => {
+      releaseFetch();
+      await fetchGate;
+      return new Response(VALID_ZIP, {
+        headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+      });
+    }
+  });
+  try {
+    const dlPromise = env.id("download-selected-btn").fire("click");
+    await fetchStarted;
+
+    // 侧栏正忙于下载 701 时，后台完成了 702 的一键下载
+    await env.externalWrite((latest) => {
+      latest.updates[1].status = "downloaded";
+      latest.updates[1].selected = false;
+      latest.updates[1].filePath = "样本漫画/样本漫画 702話.zip";
+    });
+    finishFetch();
+    await dlPromise;
+    await env.flush();
+
+    assert.deepEqual(env.state().updates.map((u) => u.status), ["downloaded", "downloaded"]);
+    assert.equal(env.id("pending-count").textContent, 0, "任务结束后应已同步外部完成的记录");
+  } finally {
+    env.cleanup();
+  }
+});

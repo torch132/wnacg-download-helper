@@ -683,6 +683,37 @@ export function isSameChapterAcrossCollections(first, second) {
   return Boolean(first?.watchId && first.watchId === second?.watchId);
 }
 
+/**
+ * 判断两条更新记录是否属于“同版本等价章节组”。
+ * 仅在同一漫画、同一章节 aid 且无修正版本属性一致时返回 true，
+ * 避免对无修正洗版候选的操作误改旧普通版历史记录。
+ */
+export function isSameVersionEquivalentUpdate(first, second) {
+  if (!first || !second) return false;
+  const firstKey = String(first.recordKey || `album:${first.aid || ""}`);
+  const secondKey = String(second.recordKey || `album:${second.aid || ""}`);
+  if (firstKey === secondKey) return true;
+  if (!isSameChapterAcrossCollections(first, second)) {
+    // 若两条均为不同合集下的同一子话（同 downloadAid、同漫画），也视为同组。
+    const firstKind = chapterRecordKind(first);
+    const secondKind = chapterRecordKind(second);
+    if (firstKind !== "bundle" || secondKind !== "bundle") return false;
+    if (String(first.downloadAid || first.aid) !== String(second.downloadAid || second.aid)) {
+      return false;
+    }
+    const firstComic = normalizeTitle(first.comicName);
+    const secondComic = normalizeTitle(second.comicName);
+    const sameComic = firstComic && secondComic
+      ? firstComic === secondComic
+      : Boolean(first.watchId && first.watchId === second.watchId);
+    if (!sameComic) return false;
+  }
+  return (
+    parseUncensoredVersion(first.title, first.comicName).uncensored ===
+    parseUncensoredVersion(second.title, second.comicName).uncensored
+  );
+}
+
 const UPDATE_STATUS_PRIORITY = Object.freeze({
   downloaded: 5,
   downloading: 4,
@@ -786,13 +817,20 @@ export function createUpdateCandidates({
         } else if (findLocalReplacement) {
           const replacement = findLocalReplacement(updated.comicName, updated.title);
           if (replacement) {
-            if (updated.status === UPDATE_STATUS.DOWNLOADED && !updated.previousFilePath) {
-              updated.previousFilePath = updated.filePath || null;
-            }
             updated.replacement = replacement;
-            updated.status = UPDATE_STATUS.PENDING;
-            updated.selected = true;
-            updated.error = null;
+            // 用户明确忽略的洗版章节不得在后续扫描中自动复活；
+            // 已处于待处理态时保留用户当前的勾选布尔值。
+            if (updated.status !== UPDATE_STATUS.IGNORED) {
+              if (updated.status === UPDATE_STATUS.DOWNLOADED && !updated.previousFilePath) {
+                updated.previousFilePath = updated.filePath || null;
+              }
+              const keepSelected = updated.status === UPDATE_STATUS.PENDING
+                ? Boolean(updated.selected)
+                : true;
+              updated.status = UPDATE_STATUS.PENDING;
+              updated.selected = keepSelected;
+              updated.error = null;
+            }
           }
         }
       }
@@ -907,6 +945,185 @@ export function findReachedBaselineIds(albums = [], watchItems = []) {
 export function hasZipSignature(value) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value ?? []);
   return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+}
+
+/** 校验 ZIP 本地文件头 4 字节签名（PK\x03\x04）。 */
+export function hasZipLocalFileHeader(value) {
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value ?? []);
+  return (
+    hasZipSignature(bytes) &&
+    bytes.length >= 4 &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  );
+}
+
+const ZIP_EOCD_MIN_SIZE = 22;
+const ZIP_ZIP64_LOCATOR_SIZE = 20;
+const ZIP_ZIP64_EOCD_MIN_SIZE = 56;
+const ZIP_CD_HEADER_MIN_SIZE = 46;
+
+/**
+ * 从文件尾部字节中定位并解析 End of Central Directory (EOCD) 记录。
+ * 若字段使用 ZIP64 哨兵值，会返回 zip64EocdOffset 供调用方继续读取 ZIP64 EOCD。
+ */
+export function parseZipEndOfCentralDirectory(tailValue, tailOffset, totalSize) {
+  const tail = tailValue instanceof Uint8Array ? tailValue : new Uint8Array(tailValue ?? []);
+  if (tail.byteLength < ZIP_EOCD_MIN_SIZE || totalSize < ZIP_EOCD_MIN_SIZE) {
+    throw new Error("文件长度不足，缺少 ZIP 中央目录结束记录（EOCD）。");
+  }
+  const view = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+
+  // 从后向前查找合法的 EOCD 签名（0x06054b50），并确认注释长度正好延伸至文件末尾。
+  let eocdPos = -1;
+  for (let pos = tail.byteLength - ZIP_EOCD_MIN_SIZE; pos >= 0; pos -= 1) {
+    if (view.getUint32(pos, true) !== 0x06054b50) continue;
+    const commentLength = view.getUint16(pos + 20, true);
+    if (pos + ZIP_EOCD_MIN_SIZE + commentLength === tail.byteLength) {
+      eocdPos = pos;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    throw new Error("未找到有效的 ZIP 中央目录结束记录（EOCD）。");
+  }
+
+  const diskNumber = view.getUint16(eocdPos + 4, true);
+  const cdDiskNumber = view.getUint16(eocdPos + 6, true);
+  const entriesOnDisk = view.getUint16(eocdPos + 8, true);
+  const totalEntries = view.getUint16(eocdPos + 10, true);
+  const cdSize = view.getUint32(eocdPos + 12, true);
+  const cdOffset = view.getUint32(eocdPos + 16, true);
+  const eocdAbsOffset = tailOffset + eocdPos;
+
+  const isZip64 =
+    diskNumber === 0xffff ||
+    cdDiskNumber === 0xffff ||
+    entriesOnDisk === 0xffff ||
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff;
+
+  if (isZip64) {
+    const locatorPos = eocdPos - ZIP_ZIP64_LOCATOR_SIZE;
+    if (locatorPos < 0 || view.getUint32(locatorPos, true) !== 0x07064b50) {
+      throw new Error("ZIP64 归档缺少中央目录定位器。");
+    }
+    const zip64EocdOffset = Number(view.getBigUint64(locatorPos + 8, true));
+    if (!Number.isSafeInteger(zip64EocdOffset) || zip64EocdOffset < 0 || zip64EocdOffset >= eocdAbsOffset) {
+      throw new Error("ZIP64 中央目录结束记录偏移无效。");
+    }
+    return { isZip64: true, eocdAbsOffset, zip64EocdOffset };
+  }
+
+  if (diskNumber !== 0 || cdDiskNumber !== 0) {
+    throw new Error("不支持多分卷 ZIP 归档的自动替换校验。");
+  }
+  if (entriesOnDisk !== totalEntries) {
+    throw new Error("ZIP 中央目录条目计数不一致。");
+  }
+  return {
+    isZip64: false,
+    eocdAbsOffset,
+    totalEntries,
+    cdSize,
+    cdOffset,
+  };
+}
+
+/** 解析 ZIP64 End of Central Directory 记录。 */
+export function parseZip64EndOfCentralDirectory(recordValue, zip64EocdOffset) {
+  const bytes = recordValue instanceof Uint8Array ? recordValue : new Uint8Array(recordValue ?? []);
+  if (bytes.byteLength < ZIP_ZIP64_EOCD_MIN_SIZE) {
+    throw new Error("ZIP64 中央目录结束记录长度不足。");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== 0x06064b50) {
+    throw new Error("ZIP64 中央目录结束记录签名无效。");
+  }
+  const diskNumber = view.getUint32(16, true);
+  const cdDiskNumber = view.getUint32(20, true);
+  if (diskNumber !== 0 || cdDiskNumber !== 0) {
+    throw new Error("不支持多分卷 ZIP64 归档的自动替换校验。");
+  }
+  const entriesOnDisk = Number(view.getBigUint64(24, true));
+  const totalEntries = Number(view.getBigUint64(32, true));
+  const cdSize = Number(view.getBigUint64(40, true));
+  const cdOffset = Number(view.getBigUint64(48, true));
+  if (
+    !Number.isSafeInteger(totalEntries) ||
+    !Number.isSafeInteger(cdSize) ||
+    !Number.isSafeInteger(cdOffset) ||
+    entriesOnDisk !== totalEntries
+  ) {
+    throw new Error("ZIP64 中央目录元数据无效。");
+  }
+  return {
+    eocdAbsOffset: zip64EocdOffset,
+    totalEntries,
+    cdSize,
+    cdOffset,
+  };
+}
+
+/**
+ * 校验 ZIP 中央目录字节流的条目完整性，确认全部条目边界合法且至少包含 1 个有效文件条目。
+ * 返回解析得到的有效文件数与首个非 ZIP64 哨兵本地头偏移，便于抽检本地文件头签名。
+ */
+export function validateZipCentralDirectory(cdValue, expectedEntries, cdOffset) {
+  const bytes = cdValue instanceof Uint8Array ? cdValue : new Uint8Array(cdValue ?? []);
+  if (!Number.isSafeInteger(expectedEntries) || expectedEntries < 1) {
+    throw new Error("ZIP 归档中不包含任何条目。");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let cursor = 0;
+  let parsedEntries = 0;
+  let validFileEntries = 0;
+  let firstLocalHeaderOffset = null;
+
+  while (cursor < bytes.byteLength && parsedEntries < expectedEntries) {
+    if (cursor + ZIP_CD_HEADER_MIN_SIZE > bytes.byteLength) {
+      throw new Error("ZIP 中央目录条目被截断。");
+    }
+    if (view.getUint32(cursor, true) !== 0x02014b50) {
+      throw new Error("ZIP 中央目录条目签名无效。");
+    }
+    const fileNameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const localHeaderOffset = view.getUint32(cursor + 42, true);
+    const entryEnd = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLen + extraLen + commentLen;
+    if (entryEnd > bytes.byteLength) {
+      throw new Error("ZIP 中央目录条目长度越界。");
+    }
+    if (localHeaderOffset !== 0xffffffff) {
+      if (localHeaderOffset >= cdOffset) {
+        throw new Error("ZIP 条目本地文件头偏移超出中央目录边界。");
+      }
+      if (firstLocalHeaderOffset === null) {
+        firstLocalHeaderOffset = localHeaderOffset;
+      }
+    }
+    if (fileNameLen > 0) {
+      const name = decoder.decode(
+        bytes.subarray(cursor + ZIP_CD_HEADER_MIN_SIZE, cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLen),
+      );
+      if (name && !name.endsWith("/")) {
+        validFileEntries += 1;
+      }
+    }
+    cursor = entryEnd;
+    parsedEntries += 1;
+  }
+
+  if (parsedEntries !== expectedEntries || cursor !== bytes.byteLength) {
+    throw new Error("ZIP 中央目录条目数量与结构边界不匹配。");
+  }
+  if (validFileEntries < 1) {
+    throw new Error("ZIP 归档中没有有效的文件条目。");
+  }
+  return { parsedEntries, validFileEntries, firstLocalHeaderOffset };
 }
 
 export function transitionUpdate(record, nextStatus, patch = {}) {
