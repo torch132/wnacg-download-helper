@@ -69,7 +69,7 @@ test("侧栏从当前活动 wnACG 列表页提取可见章节", async () => {
   assert.match(app, /document\.querySelectorAll\("\.gallary_item"\)/);
   assert.match(app, /importCurrentPageMatches/);
   assert.match(app, /expandMatchedCollections/);
-  assert.match(app, /parseCollectionChapterPage/);
+  assert.match(app, /resolveDownloadItemsManifest/);
   assert.match(app, /async function refreshCurrentPageSnapshot\(\)/);
   assert.doesNotMatch(app, /请保持弹窗打开/);
 });
@@ -79,7 +79,7 @@ test("下载页请求携带 wnACG 会话凭据，避免伪 404", async () => {
   const appFetchStart = app.indexOf("async function fetchText(url)");
   const backgroundFetchStart = background.indexOf("async function fetchText(url)");
   const appFetchText = app.slice(appFetchStart, app.indexOf("async function resolveDownloadItems", appFetchStart));
-  const backgroundFetchText = background.slice(backgroundFetchStart, background.indexOf("function collectionChapterPageUrl", backgroundFetchStart));
+  const backgroundFetchText = background.slice(backgroundFetchStart, background.indexOf("async function resolveDownloadItems", backgroundFetchStart));
   assert.match(appFetchText, /credentials:\s*"include"/);
   assert.match(backgroundFetchText, /credentials:\s*"include"/);
   assert.doesNotMatch(appFetchText, /credentials:\s*"omit"/);
@@ -209,10 +209,11 @@ test("关注卡片被约束在左侧栏内", async () => {
 });
 
 test("列表页下载图标注入日期区域并通过后台保存到漫画目录", async () => {
-  const [content, css, background] = await Promise.all([
+  const [content, css, background, core] = await Promise.all([
     read("content-script.js"),
     read("content-script.css"),
     read("background.js"),
+    read("core.js"),
   ]);
   assert.match(content, /querySelector\("\.info > \.info_col"\)/);
   assert.match(content, /infoColumn\.append\(createButton\(info\)\)/);
@@ -228,8 +229,10 @@ test("列表页下载图标注入日期区域并通过后台保存到漫画目�
   assert.match(css, /\.wnacg-helper-title-token\.is-dl\s*\{[^}]*#a8e6cf;[^}]*#24483d;/s);
   assert.match(css, /\.wnacg-helper-title-token\.is-uncensored\s*\{[^}]*#6a9cbb;/s);
   assert.match(css, /vertical-align:\s*middle/);
-  assert.match(background, /parseDownloadItemsText/);
-  assert.match(background, /parseDownloadTitleText/);
+  assert.match(background, /resolveDownloadItemsManifest/);
+  assert.match(core, /parseDownloadItemsText/);
+  assert.match(core, /parseDownloadTitleText/);
+  assert.match(core, /parseCollectionChapterPage/);
   assert.doesNotMatch(background, /probeZip/);
   assert.match(background, /chrome\.downloads\.onDeterminingFilename/);
   assert.match(background, /suggest\(\{ filename: relativePath, conflictAction: "uniquify" \}\)/);

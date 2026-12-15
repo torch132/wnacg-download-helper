@@ -16,6 +16,9 @@ const STORE_NAME = "handles";
 const ROOT_KEY = "download-root";
 const LIBRARY_KEY = "comic-library-root";
 const PERMISSION_QUERY_TIMEOUT_MS = 2_000;
+const MAX_FOLDER_BYTES = 80;
+const MAX_FILE_BASE_BYTES = 180;
+const UTF8_ENCODER = new TextEncoder();
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -192,11 +195,15 @@ export async function scanLocalArchiveIndex(rootHandle, comicNames = [], source 
   return index;
 }
 
-/** 精确标题优先，随后是文件名中的 aid，最后才使用唯一且版本一致的话数。 */
+/** 精确标题优先（兼容完整标题与 180B 截断标题），随后是文件名中的 aid，最后才使用唯一且版本一致的话数。 */
 export function findLocalArchive(index, comicName, title, aid) {
   const archives = index?.get?.(String(comicName).trim()) || [];
-  const titleStem = normalizedArchiveStem(sanitizeFileName(title));
-  const exact = archives.find((archive) => archive.stem === titleStem);
+  const sanitizedTitle = sanitizeFileName(title).replace(/\.zip$/iu, "");
+  const titleStems = new Set([
+    normalizedArchiveStem(sanitizedTitle),
+    normalizedArchiveStem(truncateUtf8(sanitizedTitle, MAX_FILE_BASE_BYTES))
+  ]);
+  const exact = archives.find((archive) => titleStems.has(archive.stem));
   if (exact) return { ...exact, matchKind: "title" };
 
   const strongAid = String(aid ?? "").trim();
@@ -272,18 +279,28 @@ async function existingFileSize(directory, name) {
   }
 }
 
+function truncatedFileBase(title, aid, suffix = "") {
+  const fallback = `wnacg-${aid}`;
+  const rawBase = sanitizeFileName(title).replace(/\.zip$/iu, "") || fallback;
+  const suffixBytes = UTF8_ENCODER.encode(suffix).byteLength;
+  const budget = Math.max(16, MAX_FILE_BASE_BYTES - suffixBytes);
+  return truncateUtf8(rawBase, budget) || truncateUtf8(fallback, budget) || "wnacg";
+}
+
 async function chooseAvailableName(directory, title, aid) {
-  const base = sanitizeFileName(title).replace(/\.zip$/i, "") || `wnacg-${aid}`;
-  const primary = `${base}.zip`;
+  // 按 UTF-8 字节预算截断文件基名（上限 180B），避免在 APFS/ext4 上超过单组件 255B 硬限制。
+  const primary = `${truncatedFileBase(title, aid)}.zip`;
   const primarySize = await existingFileSize(directory, primary);
   if (primarySize === null || primarySize === 0) return primary;
 
-  const withAid = `${base} [aid-${aid}].zip`;
+  const aidSuffix = ` [aid-${aid}]`;
+  const withAid = `${truncatedFileBase(title, aid, aidSuffix)}${aidSuffix}.zip`;
   const withAidSize = await existingFileSize(directory, withAid);
   if (withAidSize === null || withAidSize === 0) return withAid;
 
   for (let index = 2; index < 1000; index += 1) {
-    const candidate = `${base} [aid-${aid}-${index}].zip`;
+    const indexedSuffix = ` [aid-${aid}-${index}]`;
+    const candidate = `${truncatedFileBase(title, aid, indexedSuffix)}${indexedSuffix}.zip`;
     const candidateSize = await existingFileSize(directory, candidate);
     if (candidateSize === null || candidateSize === 0) return candidate;
   }
@@ -381,7 +398,9 @@ async function writeZipResponseWithHandle({
     throw new Error("下载内容缺少有效 ZIP 文件头，已停止写入。");
   }
 
-  const directoryName = sanitizeFileName(comicName) || `漫画-${aid}`;
+  // 目录名截断至 80B，与一键下载保持同一路径规则，同时 scanLocalArchiveIndex 兼容老目录查重。
+  const directoryName =
+    truncateUtf8(sanitizeFileName(comicName), MAX_FOLDER_BYTES) || `漫画-${aid}`;
   const comicDirectory = await rootHandle.getDirectoryHandle(directoryName, { create: true });
   const fileName = await chooseAvailableName(comicDirectory, title, aid);
   const fileHandle = await comicDirectory.getFileHandle(fileName, { create: true });

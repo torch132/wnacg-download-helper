@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
+import { SimpleDOMParser } from "./helpers/simple-dom-parser.mjs";
 
 const APP_HTML = await readFile(new URL("../app.html", import.meta.url), "utf8");
 const STORAGE_KEY = "wnacgStateV1";
@@ -273,12 +274,15 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
 
   const original = {
     document: globalThis.document,
+    DOMParser: globalThis.DOMParser,
     chrome: globalThis.chrome,
     fetch: globalThis.fetch,
     indexedDB: globalThis.indexedDB,
     navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
     setTimeout: globalThis.setTimeout
   };
+
+  globalThis.DOMParser = SimpleDOMParser;
 
   globalThis.setTimeout = (fn, delay, ...args) => {
     const timer = original.setTimeout(fn, delay, ...args);
@@ -378,6 +382,7 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
     },
     cleanup() {
       globalThis.document = original.document;
+      globalThis.DOMParser = original.DOMParser;
       globalThis.chrome = original.chrome;
       globalThis.fetch = original.fetch;
       globalThis.indexedDB = original.indexedDB;
@@ -708,4 +713,198 @@ test("侧栏忙碌下载期间收到外部存储更新，在任务结束后自�
   } finally {
     env.cleanup();
   }
+});
+
+test("侧栏复查已知合集缺 #ch-wrap 时回退 act=chapters，且单个合集失败不中断其余关注项", async () => {
+  const libRoot = makeRootDir("漫画库");
+  const env = await createSidePanelEnv({
+    library: libRoot,
+    initial: {
+      watches: [
+        {
+          id: "bad-col",
+          prefix: "损坏合集",
+          enabled: true,
+          isCollection: true,
+          baselineAid: "800",
+          collectionBaselineChapterIds: []
+        },
+        {
+          id: "good-col",
+          prefix: "正常合集",
+          enabled: true,
+          isCollection: true,
+          baselineAid: "801",
+          collectionBaselineChapterIds: ["8011"]
+        }
+      ]
+    },
+    mockFetch: async (url) => {
+      if (url.includes("aid-800")) return new Response("error", { status: 503 });
+      if (url.includes("aid-801")) {
+        return new Response(`<title>正常合集</title><a class="ads" href="${DL_HOST}/801.zip">dl</a>`);
+      }
+      if (url.includes("act=chapters") && url.includes("sid=801")) {
+        return new Response(JSON.stringify({
+          code: 0,
+          sid: "801",
+          total: 1,
+          page: 1,
+          limit: 30,
+          list: [{ id: "8012", name: "正常合集 2話", dl2: `${DL_HOST}/8012.zip` }]
+        }));
+      }
+      // 栏目页（bad-col 未到达基线时会继续扫，返回空列表或包含 800）
+      return new Response(`<li class="gallary_item"><div class="title"><a href="/photos-index-aid-800.html" title="损坏合集">损坏合集</a></div></li>`);
+    }
+  });
+  try {
+    await env.id("scan-btn").fire("click");
+    await env.flush();
+    assert.ok(
+      env.state().updates.some((u) => u.recordKey === "bundle:801:8012"),
+      "已知合集缺 #ch-wrap 时侧栏应回退章节接口并成功入队子章"
+    );
+    assert.ok(
+      env.state().activity.some((a) => a.level === "error" && a.message.includes("损坏合集")),
+      "失败的单个合集应单独记录错误且不影响其余合集"
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("单次手动检查共享 collectionCache，同一父合集仅请求一次下载页", async () => {
+  const parent = "700";
+  const title = "共享缓存合集";
+  const downloadUrl = `${SITE}/download-index-aid-${parent}.html`;
+  const snapshot = {
+    url: `${SITE}/albums-index-cate-20.html`,
+    albums: [{ aid: parent, title, isCollection: true, url: `${SITE}/photos-index-aid-${parent}.html` }]
+  };
+  const collectionHtml = `<div id="ch-wrap" data-sid="${parent}" data-total="1" data-limit="30">
+    <div class="ch-row"><a class="ch-info" href="/download-index-aid-701.html?s=${parent}">
+    <span class="ch-name">${title} 1話</span></a>
+    <a class="ch-dl2" href="${DL_HOST}/701.zip">下载</a></div></div>`;
+  const env = await createSidePanelEnv({
+    snapshot,
+    library: makeRootDir("漫画库"),
+    initial: {
+      watches: [{
+        id: "col-cache",
+        prefix: title,
+        enabled: true,
+        isCollection: true,
+        baselineAid: parent,
+        collectionBaselineChapterIds: ["701"]
+      }]
+    },
+    mockFetch: async (url) => {
+      assert.equal(url, downloadUrl);
+      return new Response(collectionHtml);
+    }
+  });
+  try {
+    env.visits.length = 0;
+    await env.id("scan-btn").fire("click");
+    await env.flush();
+    assert.deepEqual(env.visits, [downloadUrl], "单次手动检查内同一父合集只应请求一次下载页");
+    assert.equal(env.state().updates[0].recordKey, "bundle:700:701");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("global 基线在第 1 页到达后直接原子升级为 series，且不对普通单话多发下载页请求", async () => {
+  const env = await createSidePanelEnv({
+    library: makeRootDir("漫画库"),
+    initial: {
+      watches: [{
+        id: "w-global",
+        prefix: "稀有漫画",
+        enabled: true,
+        baselineAid: "384588",
+        baselineKind: "global",
+        baselineTitle: "其他作品 10話"
+      }]
+    },
+    mockFetch: async (url) => {
+      assert.equal(url, `${SITE}/albums-index-cate-20.html`, "普通单话升级基线不应多发下载页或第 2 页请求");
+      return new Response(`<ul>
+        <li class="gallary_item"><div class="title"><a href="/photos-index-aid-385000.html" title="稀有漫画 1話">稀有漫画 1話</a></div></li>
+        <li class="gallary_item"><div class="title"><a href="/photos-index-aid-384588.html" title="其他作品 10話">其他作品 10話</a></div></li>
+      </ul>`);
+    }
+  });
+  try {
+    env.visits.length = 0;
+    await env.id("scan-btn").fire("click");
+    await env.flush();
+    assert.deepEqual(env.visits, [`${SITE}/albums-index-cate-20.html`]);
+    const watch = env.state().watches[0];
+    assert.equal(watch.baselineKind, "series");
+    assert.equal(watch.baselineAid, "385000");
+    assert.equal(watch.baselineTitle, "稀有漫画 1話");
+    assert.equal(env.state().updates[0].aid, "385000");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("标签第 1 页无 page-1- 前缀时直接复用当前快照，且不重复抓取第 1 页", async () => {
+  const tagUrlNoPage1 = `${SITE}/albums-index-tag-%E4%BA%BA%E5%A6%BB%E7%8D%B5%E4%BA%BA.html`;
+  const snapshot = {
+    url: tagUrlNoPage1,
+    title: "标签页",
+    albums: [{ aid: "4100", title: "人妻獵人 10話", url: `${SITE}/photos-index-aid-4100.html`, isCollection: false }]
+  };
+  const env = await createSidePanelEnv({
+    snapshot,
+    library: makeRootDir("漫画库"),
+    mockFetch: async (url) => {
+      if (url.includes("download-index-aid-4100")) {
+        return new Response(`<title>人妻獵人 10話.zip</title><a class="ads" href="${DL_HOST}/4100.zip">dl</a>`);
+      }
+      // 第 2 页无条目触发停止
+      assert.ok(!url.includes("page-1-"), `不应重复请求标签第 1 页：${url}`);
+      return new Response("<html></html>");
+    }
+  });
+  try {
+    env.id("watch-prefix-input").value = "人妻獵人";
+    await env.id("watch-form").fire("submit");
+    await env.flush();
+    assert.ok(env.visits.every((u) => !u.includes("page-1-")), "标签第 1 页应直接复用快照");
+    assert.equal(env.state().watches.length, 1);
+    assert.equal(env.state().updates[0].aid, "4100");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("readCurrentPageSnapshot 放行主页、/albums 前缀与 /search/ 页面", async () => {
+  const appSource = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const start = appSource.indexOf("func: () => {");
+  const end = appSource.indexOf("\n    }\n  });\n  const snapshot =", start);
+  assert.ok(start !== -1 && end > start, "应找到 readCurrentPageSnapshot 注入函数");
+  const injectedBody = appSource.slice(start + "func: () => {".length, end);
+  const runSnapshot = (pathname) => {
+    const fakeLocation = { hostname: "www.wnacg.com", pathname, href: `${SITE}${pathname}` };
+    const fakeDoc = {
+      title: "搜索结果",
+      querySelector: () => null,
+      querySelectorAll: () => [{
+        querySelector: (sel) => sel.includes("photos-index-aid")
+          ? { getAttribute: (k) => k === "href" ? "/photos-index-aid-9001.html" : "搜索漫画 1話", textContent: "搜索漫画 1話" }
+          : null,
+        querySelectorAll: () => []
+      }]
+    };
+    return new Function("location", "document", injectedBody)(fakeLocation, fakeDoc);
+  };
+  assert.equal(runSnapshot("/").albums[0].aid, "9001");
+  assert.equal(runSnapshot("/albums.html").albums[0].aid, "9001");
+  assert.equal(runSnapshot("/albums-index-cate-20.html").albums[0].aid, "9001");
+  assert.equal(runSnapshot("/search/?q=test").albums[0].aid, "9001");
+  assert.equal(runSnapshot("/users-login.html"), null);
 });

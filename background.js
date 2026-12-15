@@ -1,12 +1,9 @@
 import {
-  WnacgParseError,
   deriveComicName,
   findLongestPrefixMatch,
   isAllowedDownloadUrl,
   isSameChapterAcrossCollections,
-  parseCollectionChapterPage,
-  parseDownloadItemsText,
-  parseDownloadTitleText,
+  resolveDownloadItemsManifest,
   sanitizeFileName,
   truncateUtf8
 } from "./core.js";
@@ -18,6 +15,7 @@ const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
 const ACTIVE_KEY = "wnacgQuickDownloads";
 const FILENAME_PATHS_KEY = "wnacgFilenamePaths";
 const REQUEST_TIMEOUT_MS = 20_000;
+const FILENAME_SUGGEST_TIMEOUT_MS = 3_000;
 const COLLECTION_CHAPTER_INTERVAL_MS = 1_000;
 const COLLECTION_ALARM_PREFIX = "wnacg-collection:";
 const MAX_RELATIVE_PATH_BYTES = 240;
@@ -34,6 +32,7 @@ const desiredPathsByDownloadId = new Map();
 let stateWriteQueue = Promise.resolve();
 let activeWriteQueue = Promise.resolve();
 let filenamePathsWriteQueue = Promise.resolve();
+let filenamePathsLoaded = false;
 let recoveryPromise = null;
 
 async function configureSidePanel() {
@@ -55,6 +54,8 @@ async function loadFilenamePaths() {
     }
   } catch (error) {
     console.warn("wnACG 下载路径映射恢复失败", error);
+  } finally {
+    filenamePathsLoaded = true;
   }
 }
 
@@ -118,76 +119,13 @@ async function fetchText(url) {
   }
 }
 
-function collectionChapterPageUrl(sourceAid, page) {
-  const url = new URL("https://www.wnacg.com/");
-  url.search = new URLSearchParams({
-    ctl: "download",
-    act: "chapters",
-    sid: sourceAid,
-    page: String(page)
-  });
-  return url.href;
-}
-
 async function resolveDownloadItems({ aid, title, isCollection }) {
-  const downloadPageUrl = `https://www.wnacg.com/download-index-aid-${aid}.html`;
-  const html = await fetchText(downloadPageUrl);
-  const officialTitle = parseDownloadTitleText(html) || title;
-  let manifest;
-  try {
-    manifest = parseDownloadItemsText(html, {
-      sourceAid: aid,
-      sourceTitle: title,
-      pageUrl: downloadPageUrl
-    });
-  } catch (error) {
-    if (!isCollection || !(error instanceof WnacgParseError)) throw error;
-  }
-  let items = manifest ? [...manifest.items] : [];
-  let firstApiPage = manifest?.isCollection &&
-    items.length < Math.min(manifest.total, manifest.limit) ? 1 : 2;
-
-  if (isCollection && !manifest?.isCollection) {
-    // 卡片明确标为合集时，不能因下载页缺少章节容器而误下父 aid 的单个 ZIP。
-    manifest = parseCollectionChapterPage(
-      await fetchText(collectionChapterPageUrl(aid, 1)),
-      { sourceAid: aid }
-    );
-    items = [...manifest.items];
-    firstApiPage = 2;
-  }
-
-  if (manifest.isCollection) {
-    const pageCount = Math.ceil(manifest.total / Math.max(1, manifest.limit));
-    // 页面章节行不完整时先请求接口第一页，避免把缺失的话数当作已下载。
-    for (let page = firstApiPage; page <= pageCount; page += 1) {
-      const result = parseCollectionChapterPage(
-        await fetchText(collectionChapterPageUrl(manifest.sourceAid, page)),
-        { sourceAid: manifest.sourceAid }
-      );
-      items.push(...result.items);
-    }
-  }
-
-  const uniqueItems = [];
-  const seen = new Set();
-  for (const item of items) {
-    if (seen.has(item.recordKey)) continue;
-    seen.add(item.recordKey);
-    uniqueItems.push(item);
-  }
-  if (uniqueItems.length === 0) throw new Error("下载页没有可下载的章节。");
-  if (manifest.isCollection && uniqueItems.length < manifest.total) {
-    throw new Error(
-      `合集章节清单不完整：页面标注 ${manifest.total} 话，仅解析到 ${uniqueItems.length} 话。`
-    );
-  }
-  return {
-    ...manifest,
-    officialTitle,
-    total: Math.max(manifest.total, uniqueItems.length),
-    items: uniqueItems
-  };
+  return resolveDownloadItemsManifest({
+    aid,
+    title,
+    isCollection,
+    fetchText
+  });
 }
 
 async function readActiveDownloads() {
@@ -1072,6 +1010,14 @@ async function recoverQuickDownloads() {
   for (const record of state.quickDownloads.filter((item) => item.status === "downloading")) {
     if (!Number.isInteger(record.downloadId)) {
       await markRecoveryFailure(record, "浏览器重启后缺少下载任务编号。");
+      if (record.isCollection) {
+        // 同步暂停同批次余下 queued 子话，防止合集因 [failed, queued] 组合陷入不可续传死锁。
+        await pauseCollectionQueue(
+          sourceAidFor(record),
+          record.batchId,
+          "浏览器重启后缺少下载任务编号"
+        );
+      }
       continue;
     }
     const previous = records.get(record.downloadId) || {};
@@ -1177,18 +1123,54 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+function findDesiredRelativePath(item) {
   const urlKeys = [
     ...downloadUrlKeys(item.url),
     ...downloadUrlKeys(item.finalUrl)
   ].filter((key, index, keys) => key && keys.indexOf(key) === index);
-  const relativePath =
+  return (
     desiredPathsByDownloadId.get(item.id) ||
-    urlKeys.map((key) => desiredPathsByUrl.get(key)).find(Boolean);
-  if (!relativePath) return;
+    urlKeys.map((key) => desiredPathsByUrl.get(key)).find(Boolean) ||
+    null
+  );
+}
 
-  desiredPathsByDownloadId.set(item.id, relativePath);
-  suggest({ filename: relativePath, conflictAction: "uniquify" });
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  // 浏览器提供了归属扩展 ID 且不属于本扩展时，立即放行，不干扰其他下载。
+  const ownExtensionId = chrome.runtime?.id;
+  if (ownExtensionId && item.byExtensionId && item.byExtensionId !== ownExtensionId) {
+    return;
+  }
+
+  const immediatePath = findDesiredRelativePath(item);
+  if (immediatePath) {
+    desiredPathsByDownloadId.set(item.id, immediatePath);
+    suggest({ filename: immediatePath, conflictAction: "uniquify" });
+    return;
+  }
+
+  // 热态下内存映射已加载完毕仍未命中，说明不是本扩展管理的下载，直接同步放行。
+  if (filenamePathsLoaded) return;
+
+  // Service Worker 冷唤醒时，内存映射尚未从 storage.session 恢复：
+  // 返回字面量 true 声明异步 suggest，等待 filenamePathsReady（绝不等待 ensureRecovery 防止死锁）。
+  let settled = false;
+  const finishSuggest = (relativePath) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutId);
+    if (relativePath) {
+      desiredPathsByDownloadId.set(item.id, relativePath);
+      suggest({ filename: relativePath, conflictAction: "uniquify" });
+    } else {
+      suggest();
+    }
+  };
+  const timeoutId = setTimeout(() => finishSuggest(null), FILENAME_SUGGEST_TIMEOUT_MS);
+  filenamePathsReady
+    .then(() => finishSuggest(findDesiredRelativePath(item)))
+    .catch(() => finishSuggest(null));
+  return true;
 });
 
 chrome.downloads.onChanged.addListener((delta) => {

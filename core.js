@@ -557,6 +557,110 @@ export function parseCollectionChapterPage(
   };
 }
 
+/** 构造合集子章节分页接口 URL。 */
+export function collectionChapterPageUrl(sourceAid, page) {
+  const url = new URL(`${WNACG_ORIGIN}/`);
+  url.search = new URLSearchParams({
+    ctl: "download",
+    act: "chapters",
+    sid: String(sourceAid),
+    page: String(page),
+  });
+  return url.href;
+}
+
+/**
+ * 统一的下载页与合集章节清单解析器（供侧栏与后台共享，由调用方注入 fetchText）。
+ * - 已知合集在下载页缺少 #ch-wrap 容器时，回退到 act=chapters 章节接口，防止误下父 aid 单 ZIP；
+ * - 超过首屏或首屏行数不全时自动按分页补齐，并强制校验清单数量完整性。
+ */
+export async function resolveDownloadItemsManifest({
+  aid,
+  sourceAid,
+  title = "",
+  downloadPageUrl,
+  isCollection = false,
+  fetchText,
+  baseUrl,
+  allowedHost = DEFAULT_DOWNLOAD_HOST,
+} = {}) {
+  const resolvedAid = String(sourceAid || aid || "").trim();
+  if (!resolvedAid) {
+    throw new WnacgParseError("下载项目缺少有效 aid。");
+  }
+  if (typeof fetchText !== "function") {
+    throw new TypeError("resolveDownloadItemsManifest 需要提供 fetchText 函数。");
+  }
+  const pageUrl =
+    downloadPageUrl || `${WNACG_ORIGIN}/download-index-aid-${resolvedAid}.html`;
+  const resolvedBaseUrl = baseUrl || pageUrl;
+  const html = await fetchText(pageUrl);
+  const officialTitle = parseDownloadTitleText(html) || String(title || "").trim();
+
+  let manifest;
+  try {
+    manifest = parseDownloadItemsText(html, {
+      sourceAid: resolvedAid,
+      sourceTitle: title,
+      pageUrl,
+      baseUrl: resolvedBaseUrl,
+      allowedHost,
+    });
+  } catch (error) {
+    // 卡片或关注项已明确标为合集时，下载页缺容器/备用链接的解析错误应交给章节接口回退处理。
+    if (!isCollection || !(error instanceof WnacgParseError)) throw error;
+  }
+
+  let items = manifest ? [...manifest.items] : [];
+  let firstApiPage =
+    manifest?.isCollection && items.length < Math.min(manifest.total, manifest.limit)
+      ? 1
+      : 2;
+
+  if (isCollection && !manifest?.isCollection) {
+    // 卡片明确标为合集时，不能因下载页缺少 #ch-wrap 而退化为父 aid 的单个 ZIP。
+    manifest = parseCollectionChapterPage(
+      await fetchText(collectionChapterPageUrl(resolvedAid, 1)),
+      { sourceAid: resolvedAid, baseUrl: WNACG_ORIGIN, allowedHost },
+    );
+    items = [...manifest.items];
+    firstApiPage = 2;
+  }
+
+  if (manifest.isCollection) {
+    const pageCount = Math.ceil(manifest.total / Math.max(1, manifest.limit));
+    for (let page = firstApiPage; page <= pageCount; page += 1) {
+      const result = parseCollectionChapterPage(
+        await fetchText(collectionChapterPageUrl(manifest.sourceAid, page)),
+        { sourceAid: manifest.sourceAid, baseUrl: WNACG_ORIGIN, allowedHost },
+      );
+      items.push(...result.items);
+    }
+  }
+
+  const uniqueItems = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (seen.has(item.recordKey)) continue;
+    seen.add(item.recordKey);
+    uniqueItems.push(item);
+  }
+  if (uniqueItems.length === 0) {
+    throw new WnacgParseError("下载页没有可下载的章节。");
+  }
+  if (manifest.isCollection && uniqueItems.length < manifest.total) {
+    throw new WnacgParseError(
+      `合集章节清单不完整：页面标注 ${manifest.total} 话，仅解析到 ${uniqueItems.length} 话。`,
+    );
+  }
+  return {
+    ...manifest,
+    officialTitle,
+    total: Math.max(manifest.total, uniqueItems.length),
+    items: uniqueItems,
+  };
+}
+
 export function sanitizeFileName(value, fallback = "untitled") {
   const clean = (input) => String(input ?? "")
     .normalize("NFKC")
@@ -933,8 +1037,11 @@ export function findReachedBaselineIds(albums = [], watchItems = []) {
   for (const watchItem of watchItems) {
     const baselineAid = Number(watchItem?.baselineAid);
     if (!Number.isFinite(baselineAid)) continue;
-    const matchingAids = albums
-      .filter((album) => findLongestPrefixMatch(album?.title, [watchItem]) === watchItem)
+    // global 基线表示全栏目时间边界，不按漫画标题过滤，页面任意条目 aid <= baselineAid 即已越过基线。
+    const sourceAlbums = watchItem?.baselineKind === "global"
+      ? albums
+      : albums.filter((album) => findLongestPrefixMatch(album?.title, [watchItem]) === watchItem);
+    const matchingAids = sourceAlbums
       .map((album) => Number(album?.sourceAid || album?.aid))
       .filter(Number.isFinite);
     if (matchingAids.some((aid) => aid <= baselineAid)) reached.add(watchItem.id);

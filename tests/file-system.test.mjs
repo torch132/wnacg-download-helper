@@ -418,3 +418,85 @@ test("Chrome 未返回旧目录的权限时可退出查重和保存目录检查"
     fileSystem.ensureLibraryWritePermission(stalled, true)
   ]), ["unavailable", "unavailable", false, false, false]);
 });
+
+test("writeZipResponse 对超长 UTF-8 目录与文件名截断（目录<=80B、文件名<=184B）且查重兼容老目录与截断名", async () => {
+  const encoder = new TextEncoder();
+  const longComic = "超长漫画名称测试".repeat(5); // 120B (>80B)
+  const longTitle = `${longComic} ${"附加副标题内容".repeat(12)} 1-2話 [中国翻訳]`; // >350B (>255B)
+  const folders = new Map();
+  const makeDir = () => {
+    const files = new Map();
+    return {
+      files,
+      async getFileHandle(name, opts) {
+        if (!files.has(name) && !opts?.create) {
+          throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+        }
+        if (!files.has(name)) files.set(name, new Uint8Array());
+        return {
+          name,
+          kind: "file",
+          async getFile() {
+            const bytes = files.get(name);
+            return {
+              size: bytes.length,
+              slice(start = 0, end = bytes.length) {
+                const part = bytes.subarray(start, end);
+                return { async arrayBuffer() { return part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength); } };
+              }
+            };
+          },
+          async createWritable() {
+            const chunks = [];
+            return {
+              async write(v) { chunks.push(Uint8Array.from(v)); },
+              async close() { files.set(name, Uint8Array.from(chunks.flatMap((c) => [...c]))); },
+              async abort() {}
+            };
+          }
+        };
+      },
+      async *values() {
+        for (const name of files.keys()) yield await this.getFileHandle(name, { create: false });
+      }
+    };
+  };
+  const root = {
+    async getDirectoryHandle(name, opts) {
+      if (!folders.has(name)) {
+        if (!opts?.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+        folders.set(name, makeDir());
+      }
+      return folders.get(name);
+    }
+  };
+  const makeZipRes = () => ({
+    ok: true,
+    headers: { get(k) { return k === "content-type" ? "application/zip" : k === "content-length" ? String(VALID_ZIP_BYTES.length) : null; } },
+    body: new ReadableStream({ start(c) { c.enqueue(VALID_ZIP_BYTES); c.close(); } })
+  });
+
+  const first = await fileSystem.writeZipResponse({
+    rootHandle: root,
+    comicName: longComic,
+    title: longTitle,
+    aid: "999",
+    response: makeZipRes()
+  });
+  const second = await fileSystem.writeZipResponse({
+    rootHandle: root,
+    comicName: longComic,
+    title: longTitle,
+    aid: "999",
+    response: makeZipRes()
+  });
+  const [dirName] = first.relativePath.split("/");
+  assert.ok(encoder.encode(dirName).byteLength <= 80, `目录名应 <=80B，实际 ${encoder.encode(dirName).byteLength}B`);
+  assert.ok(encoder.encode(first.fileName).byteLength <= 184, `主文件名应 <=184B，实际 ${encoder.encode(first.fileName).byteLength}B`);
+  assert.ok(encoder.encode(second.fileName).byteLength <= 184, `冲突回退文件名应 <=184B，实际 ${encoder.encode(second.fileName).byteLength}B`);
+  assert.match(second.fileName, /\[aid-999\]\.zip$/u);
+
+  // 本地查重同时兼容 80B 截断目录与 180B 截断文件名
+  const index = await fileSystem.scanLocalArchiveIndex(root, [longComic]);
+  assert.ok(fileSystem.findLocalArchive(index, longComic, longTitle, "999"));
+});

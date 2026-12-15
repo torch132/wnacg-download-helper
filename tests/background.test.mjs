@@ -27,6 +27,9 @@ function collectionDownloadPage({ sourceAid, items, total = items.length, limit 
 
 function createEnvironment({
   localState,
+  initialSession = {},
+  sessionDelayMs = 0,
+  runtimeId = "test-ext-id",
   initialDownloads = new Map(),
   fetchGate,
   pageTitle,
@@ -45,7 +48,8 @@ function createEnvironment({
       lastScanAt: null
     }
   };
-  let session = {};
+  let session = structuredClone(initialSession);
+  const removedFiles = [];
   const sessionReadKeys = [];
   let messageListener;
   let changedListener;
@@ -116,6 +120,9 @@ function createEnvironment({
       session: {
         get: async (key) => {
           sessionReadKeys.push(key);
+          if (sessionDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, sessionDelayMs));
+          }
           return structuredClone(session);
         },
         set: async (value) => {
@@ -124,6 +131,7 @@ function createEnvironment({
       }
     },
     runtime: {
+      id: runtimeId,
       onMessage: {
         addListener(listener) {
           messageListener = listener;
@@ -180,6 +188,7 @@ function createEnvironment({
         return item ? [structuredClone(item)] : [];
       },
       async removeFile(id) {
+        removedFiles.push(id);
         const item = downloads.get(id);
         if (item) item.exists = false;
       },
@@ -236,6 +245,10 @@ function createEnvironment({
     sentMessages,
     sidePanelCalls,
     alarms,
+    removedFiles,
+    get determiningFilenameListener() {
+      return determiningFilenameListener;
+    },
     get downloadCalls() {
       return downloadCalls;
     },
@@ -1364,4 +1377,165 @@ test("合集写回清单时保留旧版父 aid 历史但不计入当前下载", 
   );
   assert.ok(env.local.wnacgStateV1.quickDownloads.slice(1)
     .every((item) => item.sourceAid === sourceAid));
+});
+
+test("Service Worker 冷唤醒时 onDeterminingFilename 异步等待路径映射并避免误删文件", async () => {
+  const zipUrl = "https://dl1.wn01.download/down/386240/cold-wake.zip?n=abc";
+  const expectedRel = "测试漫画/测试漫画 1話.zip";
+  const env = createEnvironment({
+    sessionDelayMs: 30,
+    initialSession: {
+      wnacgFilenamePaths: {
+        [zipUrl]: expectedRel,
+        "https://dl1.wn01.download/down/386240/cold-wake.zip": expectedRel
+      },
+      wnacgQuickDownloads: {
+        "555": {
+          aid: "386240",
+          downloadAid: "386240",
+          sourceAid: "386240",
+          recordKey: "album:386240",
+          batchId: "b-cold",
+          comicName: "测试漫画",
+          title: "测试漫画 1話",
+          zipUrl,
+          relativePath: expectedRel,
+          tabIds: []
+        }
+      }
+    },
+    localState: {
+      version: 1,
+      watches: [],
+      updates: [],
+      quickDownloads: [{
+        aid: "386240",
+        downloadAid: "386240",
+        sourceAid: "386240",
+        recordKey: "album:386240",
+        batchId: "b-cold",
+        comicName: "测试漫画",
+        title: "测试漫画 1話",
+        zipUrl,
+        relativePath: expectedRel,
+        status: "downloading",
+        downloadId: 555
+      }],
+      activity: [],
+      lastScanAt: null
+    },
+    initialDownloads: new Map([[555, {
+      id: 555,
+      state: "in_progress",
+      url: zipUrl,
+      finalUrl: zipUrl,
+      filename: "/Users/tester/Downloads/server-hash.zip",
+      mime: "application/zip",
+      fileSize: 1024,
+      exists: true
+    }]])
+  });
+
+  await importBackground("cold-wake-determining-filename");
+
+  // 1. 其他扩展的下载必须直接忽略放行（同步返回 undefined）
+  let foreignSuggestCalls = 0;
+  const foreignRet = env.determiningFilenameListener(
+    { id: 999, url: zipUrl, finalUrl: zipUrl, byExtensionId: "other-ext-id" },
+    () => { foreignSuggestCalls += 1; }
+  );
+  assert.equal(foreignRet, undefined);
+  assert.equal(foreignSuggestCalls, 0);
+
+  // 2. 冷唤醒瞬间本扩展下载进入监听：必须返回 true 并在 storage.session 恢复后异步 suggest
+  const ownSuggested = deferred();
+  const ret = env.determiningFilenameListener(
+    { id: 555, url: zipUrl, finalUrl: zipUrl, byExtensionId: "test-ext-id" },
+    (value) => ownSuggested.resolve(value)
+  );
+  assert.equal(ret, true, "冷唤醒未就绪时必须返回字面量 true 声明异步 suggest");
+
+  // 3. 冷唤醒瞬间未知非本扩展 URL 也应在恢复完成后调用无参 suggest() 放行
+  const unknownSuggested = deferred();
+  const unknownRet = env.determiningFilenameListener(
+    { id: 556, url: "https://example.com/other.bin", finalUrl: "https://example.com/other.bin" },
+    (value) => unknownSuggested.resolve(value)
+  );
+  assert.equal(unknownRet, true);
+
+  const [ownValue, unknownValue] = await Promise.all([ownSuggested.promise, unknownSuggested.promise]);
+  assert.deepEqual(ownValue, { filename: expectedRel, conflictAction: "uniquify" });
+  assert.equal(unknownValue, undefined, "未命中映射时应调用无参 suggest() 放行");
+
+  // 4. 按建议路径落盘完成后，终检成功且绝不调用 removeFile 误删
+  env.downloads.get(555).filename = `/Users/tester/Downloads/${ownValue.filename}`;
+  env.downloads.get(555).state = "complete";
+  env.change({ id: 555, state: { current: "complete" } });
+  await waitFor(
+    () => env.local.wnacgStateV1.quickDownloads[0].status === "downloaded",
+    "冷唤醒恢复后的下载应正常收敛为 downloaded"
+  );
+  assert.deepEqual(env.removedFiles, []);
+});
+
+test("合集恢复遇到缺少 downloadId 的 downloading 记录时暂停队列并支持再次点击续传", async () => {
+  const sourceAid = "399100";
+  const batchId = "deadlock-batch";
+  const items = [
+    { aid: "399101", title: "恢复合集 1話" },
+    { aid: "399102", title: "恢复合集 2話" }
+  ];
+  const env = createEnvironment({
+    collection: { sourceAid, items, total: 2, limit: 30 },
+    localState: {
+      version: 1,
+      watches: [],
+      updates: [],
+      quickDownloads: [
+        {
+          aid: "399101",
+          downloadAid: "399101",
+          sourceAid,
+          recordKey: `bundle:${sourceAid}:399101`,
+          batchId,
+          title: "恢复合集 1話",
+          sourceTitle: "恢复合集",
+          comicName: "恢复合集",
+          isCollection: true,
+          collectionTotal: 2,
+          status: "downloading",
+          downloadId: null
+        },
+        {
+          aid: "399102",
+          downloadAid: "399102",
+          sourceAid,
+          recordKey: `bundle:${sourceAid}:399102`,
+          batchId,
+          title: "恢复合集 2話",
+          sourceTitle: "恢复合集",
+          comicName: "恢复合集",
+          isCollection: true,
+          collectionTotal: 2,
+          status: "queued"
+        }
+      ],
+      activity: [],
+      lastScanAt: null
+    }
+  });
+  await importBackground("collection-missing-download-id-recovery");
+  await waitFor(
+    () => env.local.wnacgStateV1.quickDownloads[1].status === "paused",
+    "缺少 downloadId 的合集子话恢复失败后应暂停剩余 queued 队列"
+  );
+  assert.equal(env.local.wnacgStateV1.quickDownloads[0].status, "failed");
+
+  const states = await env.states([sourceAid], 70);
+  assert.equal(states.states[sourceAid], "error", "按钮应转为可重试错误态而非永久 downloading 死锁");
+
+  const resumed = await env.send(sourceAid, 70, undefined, "恢复合集", true);
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.state, "downloading");
+  assert.equal(env.downloadCalls, 1, "再次点击应立即从未完成话数续传");
 });

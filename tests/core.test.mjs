@@ -756,3 +756,61 @@ test("isSameVersionEquivalentUpdate 按同漫画同版本归组，不混同普�
   assert.equal(core.isSameVersionEquivalentUpdate(albumNormal, bundleNormal), true);
   assert.equal(core.isSameVersionEquivalentUpdate(albumNormal, bundleUncensored), false);
 });
+
+test("findReachedBaselineIds 对 global 基线不按标题过滤，越过 aid 即到达边界", () => {
+  const watch = {
+    id: "rare-comic",
+    prefix: "稀有漫画",
+    enabled: true,
+    baselineAid: "384588",
+    baselineKind: "global",
+    baselineTitle: "為民服務App 25-26話",
+  };
+  const page1 = [
+    { aid: "385000", title: "稀有漫画 1話" },
+    { aid: "384588", title: "為民服務App 25-26話" },
+    { aid: "384500", title: "其他漫画 10話" },
+  ];
+  assert.deepEqual([...core.findReachedBaselineIds(page1, [watch])], ["rare-comic"]);
+  assert.deepEqual(
+    [...core.findReachedBaselineIds([{ aid: "385000", title: "稀有漫画 1話" }], [watch])],
+    [],
+  );
+});
+
+test("resolveDownloadItemsManifest 在已知合集缺少 #ch-wrap 时回退章节接口并校验完整性", async () => {
+  const visited = [];
+  const fetchText = async (url) => {
+    visited.push(url);
+    if (url.includes("download-index")) {
+      return '<title>动态合集</title><a class="ads" href="https://dl1.wn01.download/parent.zip">dl</a>';
+    }
+    if (url.includes("page=1")) {
+      return JSON.stringify({
+        code: 0,
+        sid: "900",
+        total: 2,
+        limit: 1,
+        page: 1,
+        list: [{ id: "901", name: "动态合集 1話", dl2: "https://dl1.wn01.download/901.zip" }],
+      });
+    }
+    return JSON.stringify({
+      code: 0,
+      sid: "900",
+      total: 2,
+      limit: 1,
+      page: 2,
+      list: [{ id: "902", name: "动态合集 2話", dl2: "https://dl1.wn01.download/902.zip" }],
+    });
+  };
+  const manifest = await core.resolveDownloadItemsManifest({
+    aid: "900",
+    title: "动态合集",
+    isCollection: true,
+    fetchText,
+  });
+  assert.equal(manifest.isCollection, true);
+  assert.deepEqual(manifest.items.map((item) => item.recordKey), ["bundle:900:901", "bundle:900:902"]);
+  assert.equal(visited.length, 3);
+});
