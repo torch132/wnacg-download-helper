@@ -1662,3 +1662,27 @@ test("会话快照中的唯一旧档在真实目录变得有歧义时仍写入�
     env.cleanup();
   }
 });
+
+test("侧栏刷新本地磁盘重建 ZIP 索引，不请求写权限或访问站点", async () => {
+  const prefix = "磁盘刷新漫";
+  const files = new Map([[`${prefix} 1話.zip`, new Uint8Array(VALID_ZIP)]]);
+  const library = makeRootDir("漫画库", new Map([[prefix, makeMemoryFolder(files)]]));
+  const env = await createSidePanelEnv({ library, initial: { watches: [{ id: "w", prefix, enabled: true }] } });
+  try {
+    const before = env.session().wnacgLocalArchiveSessionCache;
+    assert.equal(before.archiveCount, 1);
+    files.set(`${prefix} 2話.zip`, new Uint8Array(VALID_ZIP));
+    await env.dispatchRuntimeMessage({ type: "WNACG_SIDE_PANEL_INTENT", intent: "refresh-index", createdAt: Date.now() });
+    await env.flush();
+    assert.equal(env.id("panel-intent-action").textContent, "读取漫画库并刷新索引");
+    await env.id("panel-intent-action").fire("click");
+    await env.flush();
+    const after = env.session().wnacgLocalArchiveSessionCache;
+    assert.notEqual(after.directoryRevision, before.directoryRevision);
+    assert.equal(after.archiveCount, 2);
+    assert.equal(env.id("panel-intent-banner").dataset.tone, "success");
+    assert.deepEqual(env.visits, []);
+  } finally {
+    env.cleanup();
+  }
+});

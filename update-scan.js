@@ -285,7 +285,9 @@ export async function runUpdateScan({
 
     candidateBatches.push({ albums: eligibleAlbums, watches });
 
-    for (const watchId of findReachedBaselineIds(albums, watches)) {
+    for (const watchId of findReachedBaselineIds(albums, watches.filter((watch) =>
+      !watch.isCollection || !failedCollections.has(String(watch.baselineAid))
+    ))) {
       reachedBoundary.set(watchId, true);
     }
     if ([...reachedBoundary.values()].every(Boolean)) break;

@@ -13,6 +13,7 @@ export function createMockLocks() {
       });
       return next;
     },
+    async query() { return { held: [...pending.keys()].map((name) => ({ name })) }; },
     async flush() {
       await Promise.all(pending.values());
     }

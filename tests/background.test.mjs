@@ -1756,7 +1756,8 @@ test("后台检查拒绝外部来源，缺索引及新增未覆盖关注时明�
       initialSession
     });
     await importBackground("scan-missing");
-    assert.equal((await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS")).sessionIndexReady, false);
+    const status = await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS");
+    assert.deepEqual(status.sessionCoveredPrefixes, initialSession[SESSION_INDEX_KEY]?.coveredPrefixes || []);
     assert.equal((await env.scanMessage()).state, "session_index_missing");
     assert.equal((await env.scanMessage("WNACG_BACKGROUND_SCAN", { tab: { url: "https://evil.example/" } })).ok, false);
     assert.deepEqual(env.sidePanelOpenCalls, []);

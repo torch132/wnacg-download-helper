@@ -3,6 +3,8 @@
   const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
   const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
   const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
+  const BACKGROUND_SCAN = "WNACG_BACKGROUND_SCAN";
+  const GET_SESSION_SCAN_STATUS = "WNACG_GET_SESSION_SCAN_STATUS";
   const STORAGE_KEY = "wnacgStateV1";
   const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
   const FLOATING_UI_KEY = "wnacgFloatingUiV1";
@@ -1792,6 +1794,9 @@
 
     let appState = fpNormalizeState();
     let dirSummary = null;
+    let sessionStatus = null;
+    let sessionSummaryRevision = 0;
+    let backgroundCheckPending = false;
     let uiState = fpNormalizeUi();
     const expandedGroups = new Set();
     let currentGroups = new Map();
@@ -1802,6 +1807,53 @@
     let watchPrefixDraft = "";
     let activeCardEl = null;
     let activePillEl = null;
+
+    function canScanInBackground() {
+      return Boolean(sessionStatus?.sessionIndexReady && appState.watches.every((watch) =>
+        !watch.enabled || sessionStatus.sessionCoveredPrefixes?.includes(String(watch.prefix).trim())
+      ));
+    }
+
+    async function checkInBackground() {
+      backgroundCheckPending = true;
+      render();
+      try {
+        const result = await chrome.runtime.sendMessage({ type: BACKGROUND_SCAN });
+        if (result?.state === "session_index_missing") {
+          sessionSummaryRevision += 1;
+          sessionStatus = { sessionIndexReady: false, sessionIndexError: "本地 ZIP 索引已失效，点 Check 在侧栏刷新。" };
+          showToast("本地 ZIP 索引已失效。再次点击 Check，在侧栏读取漫画库后继续。", "info");
+        } else if (result?.state === "scan_busy") {
+          showToast("检查正在进行中。", "info");
+        } else if (!result?.ok) {
+          showToast(result?.message || "后台检查失败，请重试。", "error");
+        } else {
+          const message = result.totalAdded ? `检查完成：发现 ${result.totalAdded} 条更新` : "已是最新";
+          const warning = result.incomplete || result.collectionErrors;
+          showToast(warning ? `检查完成，发现 ${result.totalAdded} 条更新，部分关注未查完。` : message, warning ? "info" : "success");
+        }
+      } catch {
+        showToast("后台检查已中断，请重试。", "error");
+        // Worker 中断不会运行 finally。重新查询可清理已无持锁者的忙碌状态。
+        void syncSessionStatus();
+      } finally {
+        backgroundCheckPending = false;
+        render();
+      }
+    }
+
+    async function syncSessionStatus() {
+      const revision = sessionSummaryRevision;
+      try {
+        const status = await chrome.runtime.sendMessage({ type: GET_SESSION_SCAN_STATUS });
+        if (revision === sessionSummaryRevision) {
+          sessionStatus = status?.ok ? status : { sessionIndexReady: false };
+        }
+      } catch {
+        if (revision === sessionSummaryRevision) sessionStatus = { sessionIndexReady: false };
+      }
+      render();
+    }
 
     function saveUiState() {
       void chrome.storage.local.set({ [FLOATING_UI_KEY]: { ...uiState } }).catch(() => {});
@@ -2354,17 +2406,20 @@
         if (!event.isTrusted) return;
         void fpOpenSidePanel("verify-dirs");
       });
-      const scanBtn = fpEl("button", "fp-btn fp-btn-secondary", "侧栏检查更新");
-      scanBtn.type = "button";
-      scanBtn.addEventListener("click", (event) => {
-        if (!event.isTrusted) return;
-        void fpOpenSidePanel("scan");
+      const refreshBtn = fpEl("button", "fp-btn fp-btn-secondary", "侧栏刷新本地磁盘");
+      refreshBtn.type = "button";
+      refreshBtn.addEventListener("click", (event) => {
+        if (event.isTrusted) void fpOpenSidePanel("refresh-index");
       });
-      actions.append(verifyBtn, scanBtn);
+      actions.append(verifyBtn, refreshBtn);
 
       well.append(
         actions,
-        fpEl("div", "fp-dir-hint", "目录授权、本地查重与无修正写盘在浏览器右侧侧栏中完成，完成后可直接关闭侧栏，浮窗自动同步。")
+        fpEl("div", "fp-dir-hint", canScanInBackground()
+          ? `本会话已就绪 · ${sessionStatus.sessionArchiveCount || 0} 个 ZIP，点 Check 直接后台查更。`
+          : sessionStatus?.sessionIndexError || (sessionStatus?.sessionIndexReady
+            ? "当前关注超出索引覆盖范围，点 Check 在侧栏更新索引。"
+            : "本会话尚未建立 ZIP 索引，点 Check 在侧栏授权读取后自动检查。"))
       );
       panel.append(well);
       return panel;
@@ -2420,6 +2475,8 @@
     }
 
     function render() {
+      const isBusy = Boolean(dirSummary?.busy || backgroundCheckPending);
+      const progressLabel = dirSummary?.progress?.label || dirSummary?.busyText || "正在检查更新…";
       applyThemeAttr();
       const visible = getVisibleUpdates();
       const actionable = getActionableUpdates(visible);
@@ -2437,11 +2494,11 @@
         const logo = fpEl("span", "fp-logo");
         logo.append(fpIcon("logo"));
         pill.append(logo);
-        if (dirSummary?.busy) {
+        if (isBusy) {
           const busyText = fpEl("span", "fp-pill-busy");
           busyText.append(
             fpEl("span", "fp-sync-dot is-busy"),
-            document.createTextNode(dirSummary.progress?.label || dirSummary.busyText || "任务进行中")
+            document.createTextNode(progressLabel)
           );
           pill.append(busyText);
         } else {
@@ -2487,7 +2544,6 @@
       logo.append(fpIcon("logo"));
       const copy = fpEl("div", "fp-brand-copy");
       copy.append(fpEl("div", "fp-title", "wnACG 更新助手"));
-      const isBusy = Boolean(dirSummary?.busy);
       const sub = fpEl("div", `fp-subtitle${isBusy ? " is-busy" : ""}`);
       const syncDot = fpEl(
         "span",
@@ -2495,7 +2551,7 @@
       );
       const syncTime = fpFormatTime(dirSummary?.updatedAt || appState.lastScanAt);
       const subText = isBusy
-        ? (dirSummary.progress?.label || dirSummary.busyText || "侧栏任务进行中")
+        ? progressLabel
         : syncTime
           ? `${syncTime} 已同步 · 拖拽移动`
           : "实时同步 · 拖拽移动";
@@ -2507,7 +2563,7 @@
       // 顶部常驻 Check 按钮：仅响应真实用户点击（event.isTrusted）以保留 Chrome Side Panel 手势上下文，并阻断冒泡以免误触发拖拽。
       const checkBtn = fpEl("button", `fp-header-check${isBusy ? " is-busy" : ""}`);
       checkBtn.type = "button";
-      checkBtn.disabled = isBusy;
+      checkBtn.disabled = isBusy || sessionStatus === null;
       checkBtn.title = isBusy ? "Checking..." : "检查更新";
       checkBtn.setAttribute("aria-label", "检查更新");
       checkBtn.setAttribute("aria-busy", String(isBusy));
@@ -2517,8 +2573,10 @@
       });
       checkBtn.addEventListener("click", (event) => {
         event.stopPropagation();
-        if (!event.isTrusted || isBusy) return;
-        void fpOpenSidePanel("scan");
+        if (!event.isTrusted || dirSummary?.busy || backgroundCheckPending || sessionStatus === null) return;
+        // 手势只在同步点击栈内有效。索引失效后由下一次可信点击打开侧栏。
+        if (canScanInBackground()) void checkInBackground();
+        else void fpOpenSidePanel("scan");
       });
 
       const sidePanelBtn = fpEl("button", "fp-icon-btn is-accent");
@@ -2597,6 +2655,10 @@
       applyPosition(card);
     }
 
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") void syncSessionStatus();
+    });
+
     window.addEventListener("resize", () => {
       applyPosition(activeCardEl || activePillEl);
     });
@@ -2609,7 +2671,16 @@
         shouldRender = true;
       }
       if (changes?.[DIR_SUMMARY_KEY]?.newValue !== undefined) {
-        dirSummary = changes[DIR_SUMMARY_KEY].newValue || null;
+        const { oldValue, newValue } = changes[DIR_SUMMARY_KEY];
+        dirSummary = newValue || null;
+        if (oldValue?.sessionIndexReady !== newValue?.sessionIndexReady ||
+            oldValue?.sessionIndexBuiltAt !== newValue?.sessionIndexBuiltAt ||
+            oldValue?.sessionArchiveCount !== newValue?.sessionArchiveCount ||
+            JSON.stringify(oldValue?.sessionCoveredPrefixes) !== JSON.stringify(newValue?.sessionCoveredPrefixes) ||
+            oldValue?.sessionIndexError !== newValue?.sessionIndexError) {
+          sessionSummaryRevision += 1;
+          sessionStatus = newValue || { sessionIndexReady: false };
+        }
         shouldRender = true;
       }
       if (changes?.[FLOATING_UI_KEY]?.newValue) {
@@ -2630,6 +2701,7 @@
       .catch(() => {
         render();
       });
+    void syncSessionStatus();
   }
 
   mountFloatingPanel();

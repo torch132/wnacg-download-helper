@@ -13,7 +13,8 @@ function createContentEnv({
   initialState = {},
   initialDirSummary = null,
   initialFloatingUi = {},
-  sendMessageImpl = null
+  sendMessageImpl = null,
+  sessionStatus = { ok: true, sessionIndexReady: false }
 } = {}) {
   const store = {
     wnacgStateV1: structuredClone(initialState),
@@ -303,6 +304,7 @@ function createContentEnv({
     runtime: {
       async sendMessage(msg) {
         sentMessages.push({ ...msg });
+        if (msg.type === "WNACG_GET_SESSION_SCAN_STATUS") return sessionStatus;
         if (sendMessageImpl) return sendMessageImpl(msg);
         return { ok: true };
       },
@@ -339,7 +341,7 @@ function createContentEnv({
     Error,
     RegExp,
     JSON,
-    setTimeout,
+    setTimeout: (fn, delay) => setTimeout(fn, delay).unref(),
     clearTimeout,
     crypto: globalThis.crypto,
     navigator: {}
@@ -369,6 +371,10 @@ function createContentEnv({
     sentMessages,
     load,
     flush,
+    async updateState(next) {
+      await chrome.storage.local.set({ wnacgStateV1: next });
+      await flush();
+    },
     async updateDirSummary(next) {
       await chrome.storage.local.set({ wnacgDirSummaryV1: next });
       await flush();
@@ -427,7 +433,7 @@ test("浮窗顶栏常驻 Check 与侧栏按钮：手风琴全折仍可见、拒�
   checkBtn.dispatchEvent({ type: "click", isTrusted: false });
   sidePanelBtn.dispatchEvent({ type: "click", isTrusted: false });
   await env.flush();
-  assert.deepEqual(env.sentMessages, []);
+  assert.deepEqual(env.sentMessages, [{ type: "WNACG_GET_SESSION_SCAN_STATUS" }]);
 
   // 真实点击 Check 按钮应通过 WNACG_OPEN_SIDE_PANEL 发送 intent: "scan"
   const clickEvt = { type: "click", isTrusted: true };
@@ -439,6 +445,7 @@ test("浮窗顶栏常驻 Check 与侧栏按钮：手风琴全折仍可见、拒�
   sidePanelBtn.dispatchEvent({ type: "click", isTrusted: true });
   await env.flush();
   assert.deepEqual(env.sentMessages, [
+    { type: "WNACG_GET_SESSION_SCAN_STATUS" },
     { type: "WNACG_OPEN_SIDE_PANEL", intent: "scan", prefix: "" },
     { type: "WNACG_OPEN_SIDE_PANEL", intent: "manage", prefix: "" }
   ]);
@@ -469,7 +476,7 @@ test("浮窗顶栏 Check 按钮在 wnacgDirSummaryV1.busy=true 时进入忙碌�
   // 忙碌态点击不应重复拉起侧栏
   busyBtn.dispatchEvent({ type: "click", isTrusted: true });
   await env.flush();
-  assert.deepEqual(env.sentMessages, []);
+  assert.deepEqual(env.sentMessages, [{ type: "WNACG_GET_SESSION_SCAN_STATUS" }]);
 
   // 任务完成后通过 storage.onChanged 同步恢复可点状态
   await env.updateDirSummary({
@@ -489,6 +496,7 @@ test("浮窗顶栏 Check 按钮在 wnacgDirSummaryV1.busy=true 时进入忙碌�
   idleBtn.dispatchEvent({ type: "click", isTrusted: true });
   await env.flush();
   assert.deepEqual(env.sentMessages, [
+    { type: "WNACG_GET_SESSION_SCAN_STATUS" },
     { type: "WNACG_OPEN_SIDE_PANEL", intent: "scan", prefix: "" }
   ]);
 });
@@ -517,17 +525,18 @@ test("浮窗目录区使用原生侧栏文案，且自动展开失败时显示�
   const dirButtons = dirActions.querySelectorAll("button");
   assert.deepEqual(
     dirButtons.map((btn) => btn.textContent),
-    ["侧栏查重 / 授权目录", "侧栏检查更新"]
+    ["侧栏查重 / 授权目录", "侧栏刷新本地磁盘"]
   );
   const hint = shadow.querySelector(".fp-dir-hint");
   assert.equal(
     hint.textContent,
-    "目录授权、本地查重与无修正写盘在浏览器右侧侧栏中完成，完成后可直接关闭侧栏，浮窗自动同步。"
+    "本会话尚未建立 ZIP 索引，点 Check 在侧栏授权读取后自动检查。"
   );
 
   dirButtons[0].dispatchEvent({ type: "click", isTrusted: true });
   await env.flush();
   assert.deepEqual(env.sentMessages, [
+    { type: "WNACG_GET_SESSION_SCAN_STATUS" },
     { type: "WNACG_OPEN_SIDE_PANEL", intent: "verify-dirs", prefix: "" }
   ]);
   const toastRegion = env.document.getElementById("wnacg-helper-toast-region");
@@ -536,4 +545,79 @@ test("浮窗目录区使用原生侧栏文案，且自动展开失败时显示�
     toastRegion.children[0].textContent,
     "无法自动展开侧栏，请点击浏览器右上角扩展图标打开"
   );
+});
+
+const statusReady = {
+  ok: true, sessionIndexReady: true, sessionCoveredPrefixes: ["样本漫画"],
+  sessionIndexBuiltAt: "2026-12-16T12:00:00.000Z", sessionArchiveCount: 128
+};
+const enabledWatch = { id: "w1", prefix: "样本漫画", enabled: true };
+
+test("浮窗已就绪的 Check 同步提交后台消息并立即旋转，实时显示进度与更新结果", async () => {
+  let finish;
+  const env = createContentEnv({
+    initialState: { watches: [enabledWatch] },
+    initialFloatingUi: { openSections: ["dirs", "updates"] },
+    sessionStatus: statusReady,
+    sendMessageImpl: () => new Promise((resolve) => { finish = resolve; })
+  });
+  await env.load();
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  const check = () => shadow.querySelector(".fp-header-check");
+  assert.match(shadow.querySelector(".fp-dir-hint").textContent, /本会话已就绪 · 128 个 ZIP/);
+  check().dispatchEvent({ type: "click", isTrusted: false });
+  assert.equal(env.sentMessages.length, 1);
+  check().dispatchEvent({ type: "click", isTrusted: true });
+  assert.equal(env.sentMessages.at(-1).type, "WNACG_BACKGROUND_SCAN");
+  assert.equal(check().classList.contains("is-busy"), true);
+  assert.equal(check().disabled, true);
+  await env.updateDirSummary({ busy: true, progress: { current: 2, total: 20, label: "正在读取栏目 2/20" } });
+  assert.match(shadow.querySelector(".fp-subtitle").textContent, /栏目 2\/20/);
+  await env.updateState({ watches: [enabledWatch], updates: [{ aid: "101", comicName: "样本漫画", title: "样本漫画 2話", status: "pending" }] });
+  await env.updateDirSummary({ busy: false });
+  finish({ ok: true, totalAdded: 1 });
+  await env.flush();
+  assert.equal(check().disabled, false);
+  assert.match(shadow.querySelector(".fp-card").textContent, /样本漫画/);
+  assert.equal(env.document.getElementById("wnacg-helper-toast-region").textContent, "检查完成：发现 1 条更新");
+  assert.equal(env.sentMessages.filter(({ type }) => type === "WNACG_OPEN_SIDE_PANEL").length, 0);
+});
+
+test("会话索引刚失效时不异步唤起侧栏，下一次可信点击同步回退", async () => {
+  const env = createContentEnv({
+    initialState: { watches: [enabledWatch] },
+    sessionStatus: statusReady,
+    sendMessageImpl: async ({ type }) => type === "WNACG_BACKGROUND_SCAN"
+      ? { ok: false, state: "session_index_missing" } : { ok: true }
+  });
+  await env.load();
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  const click = () => shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
+  click();
+  await env.flush();
+  assert.equal(env.sentMessages.at(-1).type, "WNACG_BACKGROUND_SCAN");
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(env.document.getElementById("wnacg-helper-toast-region").textContent, /再次点击 Check/);
+  click();
+  assert.deepEqual(env.sentMessages.at(-1), { type: "WNACG_OPEN_SIDE_PANEL", intent: "scan", prefix: "" });
+});
+
+test("浮窗基于当前已启用关注检查覆盖，显式磁盘刷新使用独立侧栏意图", async () => {
+  const env = createContentEnv({
+    initialState: { watches: [enabledWatch, { id: "new", prefix: "新关注", enabled: true }] },
+    initialFloatingUi: { openSections: ["dirs"] },
+    sessionStatus: statusReady
+  });
+  await env.load();
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  assert.match(shadow.querySelector(".fp-dir-hint").textContent, /超出索引覆盖范围/);
+  shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
+  assert.equal(env.sentMessages.at(-1).intent, "scan");
+  const [, refresh] = shadow.querySelector(".fp-dir-actions").querySelectorAll("button");
+  refresh.dispatchEvent({ type: "click", isTrusted: true });
+  assert.equal(env.sentMessages.at(-1).intent, "refresh-index");
+  await env.updateDirSummary({ ...statusReady, sessionCoveredPrefixes: ["样本漫画", "新关注"] });
+  shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
+  assert.equal(env.sentMessages.at(-1).type, "WNACG_BACKGROUND_SCAN");
+  await env.flush();
 });

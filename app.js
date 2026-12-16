@@ -144,20 +144,21 @@ function handleStorageChanged(changes, areaName) {
 }
 
 // 冷启动、迟到的 session 写入和实时消息都用同一把锁认领记录。
-async function receivePanelIntents({ fromColdStart = false } = {}) {
+async function receivePanelIntents() {
   if (!Number.isInteger(panelWindowId)) return;
   try {
-    await withPanelIntents(async (intents, save) => {
+    const received = await withPanelIntents(async (intents, save) => {
       const fresh = intents.filter(isFreshPanelIntent);
       const received = fresh.filter((item) => item.windowId === panelWindowId && item.requestId);
       const claimed = new Set(received.map((item) => item.requestId));
       const remaining = fresh.filter((item) => !claimed.has(item.requestId));
       if (remaining.length !== intents.length) await save(remaining);
-      for (const item of new Map(received.map((intent) => [intent.requestId, intent])).values()) {
-        if (!panelInitialized) queuedPanelIntent = item;
-        else applyPanelIntent(item, { fromColdStart });
-      }
+      return new Map(received.map((intent) => [intent.requestId, intent])).values();
     });
+    for (const item of received) {
+      if (!panelInitialized) queuedPanelIntent = item;
+      else applyPanelIntent(item);
+    }
   } catch (error) {
     console.warn("wnACG 侧栏意图读取失败", error);
   }
@@ -269,18 +270,19 @@ function hidePanelIntentBanner() {
   elements["panel-intent-banner"]?.toggleAttribute("hidden", true);
 }
 
-/**
- * 当浮窗触发检查更新但本地漫画库尚未授权时，展示一键「授权并立即检查」横幅；
- * 严格不在无用户手势上下文下静默调用 requestPermission / showDirectoryPicker。
- */
-function promptScanAuthorizationBanner() {
-  pendingPanelIntent = "scan";
+// 读目录需要侧栏中的用户手势，授权完成后继续原操作。
+function promptLibraryRead(intent = "scan") {
+  pendingPanelIntent = intent;
   directoryDrawerUserToggled = true;
   setDirectoryDrawerOpen(true);
-  const canQuickReauth = Boolean(libraryHandle && lastLibraryPermission === "prompt");
-  const actionLabel = canQuickReauth ? "授权漫画库并检查更新" : "选择漫画库并检查更新";
-  const bannerText = "授权本次 Chrome 会话的漫画库读取后将自动开始检查更新。";
-  setPanelIntentBanner(bannerText, "warning", { label: actionLabel });
+  const existing = libraryHandle && ["prompt", "granted"].includes(lastLibraryPermission);
+  const isScan = intent === "scan";
+  const label = isScan ? (existing ? "授权漫画库并检查更新" : "选择漫画库并检查更新")
+    : (existing ? "读取漫画库并刷新索引" : "选择漫画库并刷新索引");
+  const message = isScan
+    ? "授权本次 Chrome 会话的漫画库读取后将自动开始检查更新。同一会话内后续点击浮窗 Check 将直接后台查更，不再弹出侧栏。"
+    : "读取漫画库后刷新本次 Chrome 会话的 ZIP 索引。";
+  setPanelIntentBanner(message, "warning", { label });
   highlightIntentTargets(elements["panel-intent-action"], elements["choose-library-btn"]);
   elements["panel-intent-action"]?.focus?.();
 }
@@ -299,6 +301,15 @@ function applyPanelIntent(payload, { fromColdStart = false } = {}) {
 
   const libraryGranted = lastLibraryPermission === "granted";
   const saveGranted = lastDirectoryPermission === "granted";
+
+  if (intent === "refresh-index") {
+    if (busy || panelScan) {
+      setPanelIntentBanner("当前有任务进行中，请在结束后刷新本地磁盘。", "info");
+      return;
+    }
+    promptLibraryRead(intent);
+    return;
+  }
 
   if (intent === "verify-dirs") {
     directoryDrawerUserToggled = true;
@@ -412,7 +423,7 @@ function applyPanelIntent(payload, { fromColdStart = false } = {}) {
       return;
     }
     if (!libraryGranted || permissionPending) {
-      promptScanAuthorizationBanner();
+      promptLibraryRead();
       return;
     }
     setActiveView("updates");
@@ -482,15 +493,20 @@ async function init() {
   // 保存目录权限询问独立更新 UI，不能挡住只读检查。
   void refreshDirectoryStatus();
   let libraryWarning = null;
-  const libraryReady = await refreshLocalArchiveIndex(false).catch(async (error) => {
+  const libraryReady = await (queuedPanelIntent?.intent === "refresh-index"
+    ? refreshLibraryStatus().then(() => false)
+    : refreshLocalArchiveIndex(false)).catch(async (error) => {
     libraryWarning = readableError(error);
     await refreshLibraryStatus();
     return false;
   });
-  const imported = libraryReady && queuedPanelIntent?.intent !== "scan"
-    ? await applyCandidateAlbums((await collectCurrentPageMatches(currentPageSnapshot, state.watches, {
+  const imported = libraryReady && !["scan", "refresh-index"].includes(queuedPanelIntent?.intent)
+    ? await collectCurrentPageMatches(currentPageSnapshot, state.watches, {
       scanTagPages: false, hasLocalReplacement
-    })).albums, state.watches)
+    }).then(({ albums }) => applyCandidateAlbums(albums, state.watches)).catch((error) => {
+      showToast(`导入当前页面失败：${readableError(error)}`, "warning");
+      return [];
+    })
     : [];
   if (imported.length > 0) {
     await commitState((latest) => {
@@ -510,7 +526,7 @@ async function init() {
   panelInitialized = true;
   const startupIntent = queuedPanelIntent;
   queuedPanelIntent = null;
-  if (isFreshPanelIntent(startupIntent)) {
+  if (startupIntent) {
     applyPanelIntent(startupIntent, { fromColdStart: true });
   }
   scheduleDirSummarySync(true);
@@ -750,34 +766,34 @@ async function continuePendingScanIntent() {
 }
 
 async function handlePanelIntentAction() {
-  if (busy || permissionPending || pendingPanelIntent !== "scan") return;
+  if (busy || permissionPending || !pendingPanelIntent) return;
+  const refreshOnly = pendingPanelIntent === "refresh-index";
   permissionPending = true;
   syncPanelIntentActionState();
   let authorized = false;
   try {
-    if (libraryHandle && await queryLibraryPermission(libraryHandle) === "prompt") {
-      const granted = await ensureLibraryPermission(libraryHandle, true);
-      if (!granted) {
+    const useSavedHandle = libraryHandle && ["prompt", "granted"].includes(lastLibraryPermission);
+    if (useSavedHandle) {
+      if (!await ensureLibraryPermission(libraryHandle, true)) {
         await refreshLibraryStatus();
-        showToast("尚未完成目录授权，授权后将自动开始检查更新。", "warning");
+        showToast("尚未取得漫画库读取权限，请重试或重新选择目录。", "warning");
         return;
       }
-      if (!await refreshLocalArchiveIndex(false, [], { permissionAlreadyGranted: true })) {
-        showToast("无法读取本地漫画库，请确认目录可用后重新选择。", "warning");
-        return;
-      }
-      authorized = true;
     } else {
       libraryHandle = await chooseLibraryDirectory();
-      await invalidateSessionArchive();
-      if (!await refreshLocalArchiveIndex(false)) {
-        showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
-        return;
-      }
-      authorized = true;
     }
-    if (authorized) {
-      renderAll();
+    if (refreshOnly || !useSavedHandle) await invalidateSessionArchive("正在刷新本地 ZIP 索引。");
+    authorized = await refreshLocalArchiveIndex(false, [], { permissionAlreadyGranted: true });
+    if (!authorized) {
+      showToast("无法读取漫画库，请确认目录可用后重新选择。", "warning");
+      return;
+    }
+    renderAll();
+    if (refreshOnly && (await readSessionArchive()).snapshot) {
+      pendingPanelIntent = null;
+      directoryDrawerUserToggled = true;
+      setDirectoryDrawerOpen(false);
+      setPanelIntentBanner("本地 ZIP 索引已刷新，后续可直接在浮窗检查更新。", "success");
     }
   } catch (error) {
     if (error?.name !== "AbortError") showToast(readableError(error), "error");
@@ -1036,7 +1052,7 @@ async function refreshLocalArchiveIndex(
   if (localArchiveCount === 0 && state.updates.some((record) =>
     record.status === UPDATE_STATUS.DOWNLOADED
   )) {
-    throw new Error("所选漫画库未找到任何已下载 ZIP；请选包含“漫画名”子目录的根目录。");
+    showToast("漫画库未找到已下载 ZIP，请确认根目录和文件是否正确。", "warning");
   }
   localArchiveIndex = index;
   const checkedAt = new Date().toISOString();
@@ -1359,7 +1375,7 @@ async function scanFromPanel({ allowPermissionRequest = true, skipLibraryIndexRe
           panelTaskCompleted = false;
           setBusy(false);
           if (activePanelIntent?.intent === "scan") {
-            promptScanAuthorizationBanner();
+            promptLibraryRead();
           } else {
             showToast("请先选择并授权本地漫画库，再检查更新。", "warning");
           }
@@ -1372,7 +1388,7 @@ async function scanFromPanel({ allowPermissionRequest = true, skipLibraryIndexRe
         setBusy(false);
         // 自动检查期间若发现权限已回退为 prompt/missing，切回一键授权横幅，绝不无手势弹窗报错。
         if (!allowPermissionRequest && activePanelIntent?.intent === "scan") {
-          promptScanAuthorizationBanner();
+          promptLibraryRead();
           return;
         }
         const message = elements["library-status"]?.dataset.state === "unavailable"

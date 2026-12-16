@@ -11,7 +11,7 @@ import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from 
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
 import { resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
 import {
-  DIR_SUMMARY_KEY, EMPTY_PROGRESS, invalidateSessionArchive, readSessionArchive,
+  EMPTY_PROGRESS, invalidateSessionArchive, isScanLocked, readSessionArchive,
   restoreArchiveIndex, setBackgroundScan, updateDirSummary, withCurrentSessionArchive, withScanLock
 } from "./session-scan.js";
 
@@ -28,6 +28,7 @@ const ALLOWED_SIDE_PANEL_INTENTS = new Set([
   "retry",
   "scan",
   "verify-dirs",
+  "refresh-index",
   "add-watch",
   "manage"
 ]);
@@ -1154,21 +1155,21 @@ async function parseScanAlbums(html, { baseUrl }) {
 
 async function getSessionScanStatus(_message, sender) {
   if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的状态请求。");
-  // 有锁却仍显示 busy 代表持锁页面或 Worker 已经中断。
-  await withScanLock(async () => {
-    const stored = (await chrome.storage.local.get(DIR_SUMMARY_KEY))[DIR_SUMMARY_KEY];
-    if (!stored?.backgroundScan?.busy && !stored?.panelScan) return;
-    await updateDirSummary((summary) => ({
+  // 状态查询只观察扫描锁，避免与真实 Check 争抢。摘要锁防止覆盖刚发布的进度。
+  await updateDirSummary(async (summary) => {
+    if ((!summary.backgroundScan?.busy && !summary.panelScan) || await isScanLocked()) return null;
+    const interruptedPanel = summary.panelScan;
+    return {
       panelScan: false,
-      ...(summary.panelScan ? { panelBusy: false, panelBusyText: "", panelProgress: EMPTY_PROGRESS } : {}),
+      ...(interruptedPanel ? { panelBusy: false, panelBusyText: "", panelProgress: EMPTY_PROGRESS } : {}),
       backgroundScan: { busy: false, error: "上次检查已中断，请重新检查。" },
-      busy: !summary.panelScan && Boolean(summary.panelBusy),
-      busyText: summary.panelScan ? "" : summary.panelBusyText || "",
-      progress: summary.panelScan ? EMPTY_PROGRESS : summary.panelProgress || EMPTY_PROGRESS
-    }));
+      busy: !interruptedPanel && Boolean(summary.panelBusy),
+      busyText: interruptedPanel ? "" : summary.panelBusyText || "",
+      progress: interruptedPanel ? EMPTY_PROGRESS : summary.panelProgress || EMPTY_PROGRESS
+    };
   });
-  const [state, { snapshot, directoryRevision }] = await Promise.all([loadAppState(), readSessionArchive()]);
-  const ready = Boolean(restoreArchiveIndex(snapshot, directoryRevision, state.watches));
+  const { snapshot, directoryRevision } = await readSessionArchive();
+  const ready = Boolean(restoreArchiveIndex(snapshot, directoryRevision));
   return {
     ok: true,
     sessionIndexReady: ready,

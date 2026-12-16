@@ -17,11 +17,18 @@ export function withScanLock(operation) {
   return withLock(SCAN_LOCK, (lock) => lock ? operation() : { ok: false, state: "scan_busy" }, { ifAvailable: true });
 }
 
+export async function isScanLocked() {
+  const locks = await navigator.locks.query();
+  return locks.held.some(({ name }) => name === SCAN_LOCK);
+}
+
 export function updateDirSummary(mutate) {
   return withLock(DIR_SUMMARY_KEY, async () => {
     const storage = chrome.storage.local;
     const summary = (await storage.get(DIR_SUMMARY_KEY))[DIR_SUMMARY_KEY] || {};
-    Object.assign(summary, mutate(summary), { updatedAt: new Date().toISOString() });
+    const patch = await mutate(summary);
+    if (!patch) return summary;
+    Object.assign(summary, patch, { updatedAt: new Date().toISOString() });
     await storage.set({ [DIR_SUMMARY_KEY]: summary });
     return summary;
   });
@@ -69,7 +76,7 @@ export function invalidateSessionArchive(message = "本地目录已变更，请�
   return withLock(SESSION_INDEX_KEY, async () => {
     if (comicName !== undefined) {
       const { snapshot } = await readSessionArchive();
-      if (!snapshot?.coveredPrefixes.includes(comicName)) return;
+      if (snapshot && !snapshot.coveredPrefixes?.includes(comicName)) return;
     }
     const storage = chrome.storage.session;
     await storage.remove(SESSION_INDEX_KEY);
