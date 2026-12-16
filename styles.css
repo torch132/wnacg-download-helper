@@ -600,6 +600,17 @@ body[data-dir-open="true"] .directory-strip {
   border-color: var(--danger-border);
 }
 
+.directory-control-native {
+  grid-column: 1 / -1;
+}
+
+.directory-control-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .directory-control-info {
   min-width: 0;
   flex: 1 1 auto;

@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.21");
+  assert.equal(manifest.version, "1.5.22");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -114,6 +114,8 @@ test("管理页提供所有运行时控件且不加载远程资源", async () =>
   const html = await read("app.html");
   assert.match(html, /<meta name="color-scheme" content="light dark">/);
   const requiredIds = [
+    "native-control-card",
+    "toggle-native-btn",
     "choose-directory-btn",
     "choose-library-btn",
     "library-status",

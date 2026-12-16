@@ -72,6 +72,22 @@
 
       <section id="directory-drawer" class="directory-drawer" aria-label="目录与权限管理" hidden>
         <div class="directory-controls">
+          <div id="native-control-card" class="directory-control directory-control-native" aria-labelledby="native-label">
+            <div class="directory-control-info">
+              <div class="directory-control-top">
+                <span id="native-indicator" class="status-dot is-offline" aria-hidden="true"></span>
+                <span id="native-label" class="control-label">本机写入助手（macOS Native）</span>
+                <span id="native-status" class="directory-status" role="status">未启用</span>
+              </div>
+              <span id="native-path" class="directory-path" title="启用后浮窗可直接读写目标磁盘，无需每次授权">直写目标磁盘，免每次授权</span>
+            </div>
+            <div class="directory-control-actions">
+              <button id="toggle-native-btn" class="button button-secondary button-compact" type="button">
+                启用本地助手
+              </button>
+            </div>
+          </div>
+
           <div id="library-control-card" class="directory-control" aria-labelledby="library-label">
             <div class="directory-control-info">
               <div class="directory-control-top">

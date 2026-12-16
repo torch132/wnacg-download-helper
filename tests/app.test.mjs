@@ -258,7 +258,9 @@ async function createSidePanelEnv({
   saveRoot: customSaveRoot = null,
   showDirectoryPicker = null,
   activeTabUrl = `${SITE}/albums-index-cate-20.html`,
-  tabsById = null
+  tabsById = null,
+  permissions = null,
+  onSendMessage = null
 } = {}) {
   let local = {
     version: 1,
@@ -423,10 +425,12 @@ async function createSidePanelEnv({
       }
     },
     runtime: {
+      ...(onSendMessage ? { sendMessage: onSendMessage } : {}),
       onMessage: {
         addListener(fn) { runtimeListeners.add(fn); }
       }
     },
+    ...(permissions ? { permissions } : {}),
     windows: { async getCurrent() { return { id: 10 }; } },
     tabs: {
       async query() { return [{ id: 1, url: activeTabUrl }]; },
@@ -1682,6 +1686,62 @@ test("侧栏刷新本地磁盘重建 ZIP 索引，不请求写权限或访问站
     assert.equal(after.archiveCount, 2);
     assert.equal(env.id("panel-intent-banner").dataset.tone, "success");
     assert.deepEqual(env.visits, []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("侧栏启用与停用本机写入助手在用户手势中请求权限并刷新状态", async () => {
+  let permitted = false;
+  const reqCalls = [];
+  const removeCalls = [];
+  const env = await createSidePanelEnv({
+    permissions: {
+      async request(opts) {
+        reqCalls.push(opts);
+        permitted = true;
+        return true;
+      },
+      async remove(opts) {
+        removeCalls.push(opts);
+        permitted = false;
+        return true;
+      }
+    },
+    onSendMessage: async (msg) => {
+      if (msg?.type === "WNACG_NATIVE_STATUS") {
+        return permitted
+          ? {
+            ok: true,
+            permitted: true,
+            connected: true,
+            mounted: true,
+            writable: true,
+            libraryDir: "/Volumes/media/comic/R18+/韩漫",
+            saveDir: "/Volumes/media/comic/R18+/韩漫",
+            error: ""
+          }
+          : { ok: true, permitted: false, connected: false, mounted: false, writable: false, libraryDir: "", saveDir: "", error: "" };
+      }
+      return { ok: true };
+    }
+  });
+  try {
+    assert.equal(env.id("native-status").textContent, "未启用");
+    assert.equal(env.id("toggle-native-btn").textContent.trim(), "启用本地助手");
+
+    await env.id("toggle-native-btn").fire("click");
+    await env.flush();
+    assert.deepEqual(reqCalls, [{ permissions: ["nativeMessaging"] }]);
+    assert.equal(env.id("native-status").textContent, "已挂载 · 可写");
+    assert.equal(env.id("native-path").textContent, "/Volumes/media/comic/R18+/韩漫");
+    assert.equal(env.id("toggle-native-btn").textContent, "停用");
+
+    await env.id("toggle-native-btn").fire("click");
+    await env.flush();
+    assert.deepEqual(removeCalls, [{ permissions: ["nativeMessaging"] }]);
+    assert.equal(env.id("native-status").textContent, "未启用");
+    assert.equal(env.id("toggle-native-btn").textContent, "启用本地助手");
   } finally {
     env.cleanup();
   }

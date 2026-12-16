@@ -698,3 +698,49 @@ test("浮窗添加未核盘关注提示主动刷新，失败时保留输入", as
   assert.match(env.document.getElementById("wnacg-helper-toast-region").textContent, /新关注尚未核盘.*侧栏刷新本地磁盘/);
   assert.equal(env.sentMessages.filter(({ type }) => type === "WNACG_OPEN_SIDE_PANEL").length, 0);
 });
+
+test("浮窗在 Native Host 已挂载时跳过会话索引直接后台 Check，且未挂载时明确提示不弹侧栏", async () => {
+  const nativeMounted = {
+    permitted: true,
+    connected: true,
+    mounted: true,
+    writable: true,
+    libraryDir: "/Volumes/media/comic/R18+/韩漫",
+    saveDir: "/Volumes/media/comic/R18+/韩漫",
+    error: ""
+  };
+  const env = createContentEnv({
+    initialState: { watches: [enabledWatch] },
+    initialFloatingUi: { openSections: ["updates", "dirs"] },
+    sessionStatus: { ok: true, sessionIndexReady: false, native: nativeMounted },
+    sendMessageImpl: async ({ type }) => type === "WNACG_BACKGROUND_SCAN"
+      ? { ok: true, backend: "native", totalAdded: 2, incomplete: 0, collectionErrors: 0 }
+      : { ok: true }
+  });
+  await env.load();
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  assert.match(shadow.querySelector(".fp-dock-dir").textContent, /本地助手 · 韩漫/);
+  assert.match(shadow.querySelector(".fp-dir-hint").textContent, /\/Volumes\/media\/comic\/R18\+\/韩漫/);
+
+  // 即使 sessionIndexReady 为 false，Check 也直接后台检查（0 次打开侧栏）
+  shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
+  await env.flush();
+  assert.equal(env.sentMessages.at(-1).type, "WNACG_BACKGROUND_SCAN");
+  assert.equal(env.sentMessages.filter(({ type }) => type === "WNACG_OPEN_SIDE_PANEL").length, 0);
+
+  // 切换为外置盘未挂载：显示明确警告且点击 Check 不弹侧栏
+  await env.updateDirSummary({
+    native: {
+      ...nativeMounted,
+      mounted: false,
+      writable: false,
+      error: "外置盘未挂载，请先连接 /Volumes/media。"
+    }
+  });
+  assert.match(shadow.querySelector(".fp-dock-dir").textContent, /外置盘未挂载/);
+  const countBefore = env.sentMessages.length;
+  shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
+  await env.flush();
+  assert.equal(env.sentMessages.length, countBefore, "外置盘未挂载时不应派发打开侧栏或后台扫描");
+  assert.match(env.document.getElementById("wnacg-helper-toast-region").textContent, /外置盘未挂载/);
+});

@@ -40,15 +40,18 @@ import {
   readPageSnapshot, requireNewWatchPrefix, resolveDownloadItems, runUpdateScan
 } from "./update-scan.js";
 import {
-  EMPTY_PROGRESS, invalidateSessionArchive, readSessionArchive, saveSessionArchive,
+  DIR_SUMMARY_KEY, EMPTY_PROGRESS, invalidateSessionArchive, readSessionArchive, saveSessionArchive,
   serializeArchiveIndex, updateDirSummary, withScanLock
 } from "./session-scan.js";
 
 const DIR_SUMMARY_THROTTLE_MS = 150;
+const NATIVE_STATUS_MESSAGE = "WNACG_NATIVE_STATUS";
 
 let state;
 let directoryHandle = null;
 let libraryHandle = null;
+let nativeStatus = null;
+let nativePending = false;
 let localArchiveIndex = null;
 let localArchiveCount = 0;
 let lastLibraryCheckedAt = null;
@@ -124,6 +127,10 @@ function handleStorageChanged(changes, areaName) {
   if (areaName === "session" && changes?.[SIDE_PANEL_INTENT_KEY]?.newValue) {
     void receivePanelIntents();
     return;
+  }
+  if (areaName === "local" && changes?.[DIR_SUMMARY_KEY]?.newValue?.native) {
+    nativeStatus = changes[DIR_SUMMARY_KEY].newValue.native;
+    renderNativeStatus();
   }
   if (areaName !== "local" || !changes?.[STORAGE_KEY]?.newValue || !state) return;
   // 侧栏执行长时间任务期间先记录待刷新，待任务结束时再重读同步，避免撕裂进行中的 UI 状态。
@@ -484,8 +491,9 @@ async function init() {
     getLibraryDirectoryHandle().catch(() => null),
     refreshCurrentPageSnapshot()
   ]);
-  // 保存目录权限询问独立更新 UI，不能挡住只读检查。
+  // 保存目录权限询问与本机助手状态探活并行执行，不能挡住只读检查。
   void refreshDirectoryStatus();
+  void refreshNativeStatus();
   let libraryWarning = null;
   const libraryReady = await (queuedPanelIntent?.intent === "refresh-index"
     ? refreshLibraryStatus().then(() => false)
@@ -590,6 +598,11 @@ function collectElements() {
     "toggle-directories-btn",
     "directories-health-dot",
     "directory-drawer",
+    "native-control-card",
+    "native-indicator",
+    "native-status",
+    "native-path",
+    "toggle-native-btn",
     "library-control-card",
     "directory-control-card",
     "library-pill-dot",
@@ -657,6 +670,7 @@ function collectElements() {
 }
 
 function bindEvents() {
+  elements["toggle-native-btn"]?.addEventListener("click", handleNativeToggle);
   elements["choose-directory-btn"]?.addEventListener("click", handleDirectoryAction);
   elements["choose-library-btn"]?.addEventListener("click", handleLibraryAction);
   elements["toggle-directories-btn"]?.addEventListener("click", () => {
@@ -714,10 +728,12 @@ function setDirectoryDrawerOpen(open) {
 }
 
 function syncDirectoryOverview() {
+  const nativeReady = Boolean(nativeStatus?.connected && nativeStatus?.mounted);
+  const nativeUnmounted = Boolean(nativeStatus?.connected && !nativeStatus?.mounted);
   const perms = [lastLibraryPermission, lastDirectoryPermission];
-  const hasError = perms.some((p) => p === "unavailable" || p === "denied");
-  const hasWarn = perms.some((p) => p === "prompt" || p === "missing");
-  const allGranted = perms.every((p) => p === "granted");
+  const hasError = nativeUnmounted || (!nativeReady && perms.some((p) => p === "unavailable" || p === "denied"));
+  const hasWarn = !nativeReady && perms.some((p) => p === "prompt" || p === "missing");
+  const allGranted = nativeReady || perms.every((p) => p === "granted");
   const healthDot = elements["directories-health-dot"];
   if (healthDot) {
     healthDot.classList.toggle("is-online", allGranted);
@@ -726,6 +742,109 @@ function syncDirectoryOverview() {
   }
   if (directoryStatusInitialized && !directoryDrawerUserToggled) {
     setDirectoryDrawerOpen(!allGranted);
+  }
+}
+
+function renderNativeStatus() {
+  const card = elements["native-control-card"];
+  const indicator = elements["native-indicator"];
+  const statusEl = elements["native-status"];
+  const pathEl = elements["native-path"];
+  const button = elements["toggle-native-btn"];
+  if (!statusEl || !pathEl || !button) return;
+
+  const permitted = Boolean(nativeStatus?.permitted);
+  const connected = Boolean(nativeStatus?.connected);
+  const mounted = Boolean(nativeStatus?.mounted);
+  const writable = Boolean(nativeStatus?.writable);
+  const targetDir = nativeStatus?.saveDir || nativeStatus?.libraryDir || "";
+
+  const isOnline = permitted && connected && mounted;
+  const isWarn = permitted && connected && !mounted;
+  const isError = permitted && !connected;
+
+  indicator?.classList.toggle("is-online", isOnline);
+  indicator?.classList.toggle("is-warn", isWarn);
+  indicator?.classList.toggle("is-error", isError);
+  card?.classList.toggle("is-warn", isWarn);
+  card?.classList.toggle("is-error", isError);
+
+  if (isOnline) {
+    statusEl.textContent = writable ? "已挂载 · 可写" : "已挂载 · 只读";
+    pathEl.textContent = targetDir || "已连接本机助手";
+    pathEl.title = targetDir || "已连接本机助手";
+    button.textContent = "停用";
+  } else if (isWarn) {
+    statusEl.textContent = "外置盘未挂载";
+    pathEl.textContent = targetDir || nativeStatus?.error || "请先连接外置磁盘";
+    pathEl.title = nativeStatus?.error || targetDir;
+    button.textContent = "停用";
+  } else if (isError) {
+    statusEl.textContent = "未连接";
+    pathEl.textContent = nativeStatus?.error || "请先运行 native-host/install.sh 安装";
+    pathEl.title = pathEl.textContent;
+    button.textContent = "停用";
+  } else {
+    statusEl.textContent = "未启用";
+    pathEl.textContent = "直写目标磁盘，免每次授权";
+    pathEl.title = "启用后浮窗可直接读写目标磁盘，无需每次授权";
+    button.textContent = "启用本地助手";
+  }
+  setDisabled(button, nativePending);
+  syncDirectoryOverview();
+}
+
+async function refreshNativeStatus() {
+  try {
+    const res = await globalThis.chrome?.runtime?.sendMessage?.({ type: NATIVE_STATUS_MESSAGE });
+    if (res?.ok) {
+      nativeStatus = res;
+    } else if (!nativeStatus) {
+      nativeStatus = { permitted: false, connected: false, mounted: false, writable: false, libraryDir: "", saveDir: "", error: "" };
+    }
+  } catch {
+    if (!nativeStatus) {
+      nativeStatus = { permitted: false, connected: false, mounted: false, writable: false, libraryDir: "", saveDir: "", error: "" };
+    }
+  }
+  renderNativeStatus();
+}
+
+/** 在用户手势中请求或撤销可选的 nativeMessaging 权限，并立刻 ping 刷新状态。 */
+async function handleNativeToggle() {
+  if (nativePending) return;
+  const permsApi = globalThis.chrome?.permissions;
+  if (!permsApi) {
+    showToast("当前浏览器环境不支持可选本机通信权限。", "warning");
+    return;
+  }
+  nativePending = true;
+  renderNativeStatus();
+  try {
+    if (nativeStatus?.permitted) {
+      await permsApi.remove({ permissions: ["nativeMessaging"] });
+      await refreshNativeStatus();
+      showToast("已停用本机写入助手，将回退至侧栏授权与 Chrome 默认下载。", "info");
+      return;
+    }
+    const granted = await permsApi.request({ permissions: ["nativeMessaging"] });
+    if (!granted) {
+      showToast("未授予本机通信权限，保持原模式不变。", "info");
+      return;
+    }
+    await refreshNativeStatus();
+    if (nativeStatus?.connected && nativeStatus?.mounted) {
+      showToast(`已启用本机写入助手：${nativeStatus.saveDir || nativeStatus.libraryDir}`, "success");
+    } else if (nativeStatus?.connected && !nativeStatus?.mounted) {
+      showToast(nativeStatus.error || "已启用本机助手，但外置盘未挂载，请先连接磁盘。", "warning");
+    } else {
+      showToast("已授权，但未检测到本机助手，请先运行 native-host/install.sh 安装。", "warning");
+    }
+  } catch (error) {
+    showToast(readableError(error), "error");
+  } finally {
+    nativePending = false;
+    renderNativeStatus();
   }
 }
 

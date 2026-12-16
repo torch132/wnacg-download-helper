@@ -1811,7 +1811,27 @@
     let activeCardEl = null;
     let activePillEl = null;
 
+    function getNativeState() {
+      return dirSummary?.native || sessionStatus?.native || null;
+    }
+
+    function isNativeReady() {
+      const native = getNativeState();
+      return Boolean(native?.connected && native?.mounted);
+    }
+
+    function isNativeUnmounted() {
+      const native = getNativeState();
+      return Boolean(native?.connected && !native?.mounted);
+    }
+
+    function nativeLeafName(native) {
+      const raw = String(native?.saveDir || native?.libraryDir || "").replace(/\/+$/u, "");
+      return raw ? raw.split("/").at(-1) : "本地目录";
+    }
+
     function canScanInBackground() {
+      if (isNativeReady()) return true;
       return Boolean(sessionStatus?.sessionIndexReady && appState.watches.every((watch) =>
         !watch.enabled || sessionStatus.sessionCoveredPrefixes?.includes(String(watch.prefix).trim())
       ));
@@ -1851,7 +1871,11 @@
         let message = `下载完成：成功 ${result.succeeded} 项，失败 ${result.failed} 项`;
         if (result.skipped) message += `，跳过 ${result.skipped} 项`;
         message += "。";
-        if (result.hasReplacementNotice) message += "已保存至 Chrome 默认下载目录，未自动删除旧版 ZIP。";
+        if (result.hasReplacementNotice) {
+          message += result.backend === "native"
+            ? "部分旧版 ZIP 因核验未通过已保守保留，请查看活动记录。"
+            : "已保存至 Chrome 默认下载目录，未自动删除旧版 ZIP。";
+        }
         showToast(message, result.failed ? "error" : "success");
       });
     }
@@ -1861,7 +1885,10 @@
       render();
       try {
         const result = await chrome.runtime.sendMessage({ type: BACKGROUND_SCAN });
-        if (result?.state === "session_index_uncovered") {
+        if (result?.state === "native_unmounted") {
+          showToast(result?.message || "外置盘未挂载，请先连接目标磁盘。", "error");
+          void syncSessionStatus();
+        } else if (result?.state === "session_index_uncovered") {
           showToast(REFRESH_COVERAGE_HINT, "info");
           void syncSessionStatus();
         } else if (result?.state === "session_index_missing") {
@@ -2064,7 +2091,10 @@
       body.append(top, meta);
 
       if (record.replacement && record.status !== "downloaded") {
-        body.append(fpEl("div", "fp-note is-replace", `↻ 已有旧版，浮窗下载保留旧 ZIP：${record.replacement.relativePath}`));
+        const replaceText = isNativeReady()
+          ? `↻ 本地助手写入新版后将安全替换旧版：${record.replacement.relativePath}`
+          : `↻ 已有旧版，浮窗下载保留旧 ZIP：${record.replacement.relativePath}`;
+        body.append(fpEl("div", "fp-note is-replace", replaceText));
       }
       if (record.error) {
         body.append(fpEl("div", "fp-note is-error", `! ${record.error}`));
@@ -2095,7 +2125,19 @@
       } else {
         counts.append(document.createTextNode(" · 0 失败"));
       }
-      summary.append(counts, fpEl("div", "fp-dock-dir", "Chrome 默认下载目录"));
+      const native = getNativeState();
+      const targetDirEl = fpEl("div", "fp-dock-dir");
+      if (isNativeReady()) {
+        const label = `本地助手 · ${nativeLeafName(native)}`;
+        targetDirEl.title = native.saveDir || native.libraryDir || label;
+        targetDirEl.append(fpEl("span", "fp-dock-dir-dot is-online"), document.createTextNode(label));
+      } else if (isNativeUnmounted()) {
+        targetDirEl.title = native.error || "外置盘未挂载，请先连接目标磁盘。";
+        targetDirEl.append(fpEl("span", "fp-dock-dir-dot is-error"), document.createTextNode("外置盘未挂载"));
+      } else {
+        targetDirEl.textContent = "Chrome 默认下载目录";
+      }
+      summary.append(counts, targetDirEl);
 
       const dlBtn = fpEl("button", "fp-btn fp-btn-accent");
       dlBtn.type = "button";
@@ -2412,6 +2454,28 @@
       const panel = fpEl("div", "fp-acc-panel");
       const well = fpEl("div", "fp-dir-well");
 
+      const native = getNativeState();
+      const nativeReady = isNativeReady();
+      const nativeUnmounted = isNativeUnmounted();
+      const nativeLine = fpEl("div", "fp-dir-line");
+      nativeLine.append(fpEl("span", "fp-dir-key", "本机写入助手"));
+      const nativeVal = fpEl("span", "fp-dir-val");
+      const nativePath = native?.saveDir || native?.libraryDir || "";
+      nativeVal.title = native?.error || nativePath || "在侧栏点击「启用本地助手」开启";
+      nativeVal.append(
+        fpEl("span", `fp-dock-dir-dot ${nativeReady ? "is-online" : nativeUnmounted ? "is-warn" : native?.permitted ? "is-error" : ""}`),
+        document.createTextNode(
+          nativeReady
+            ? `${nativeLeafName(native)} · 已挂载`
+            : nativeUnmounted
+              ? "外置盘未挂载"
+              : native?.permitted
+                ? "未连接（请安装）"
+                : "未启用"
+        )
+      );
+      nativeLine.append(nativeVal);
+
       const libPerm = dirSummary?.library?.permission || "missing";
       const libName = dirSummary?.library?.name || "未选择目录";
       const libZip = Number(dirSummary?.library?.archiveCount || 0);
@@ -2446,7 +2510,7 @@
         )
       );
       saveLine.append(saveVal);
-      well.append(libLine, saveLine);
+      well.append(nativeLine, libLine, saveLine);
 
       if (dirSummary?.busy) well.append(buildTaskProgress());
 
@@ -2466,11 +2530,15 @@
 
       well.append(
         actions,
-        fpEl("div", "fp-dir-hint", canScanInBackground()
-          ? `本会话已就绪 · ${sessionStatus.sessionArchiveCount || 0} 个 ZIP，点 Check 直接后台查更。`
-          : sessionStatus?.sessionIndexError || (sessionStatus?.sessionIndexReady
-            ? REFRESH_COVERAGE_HINT
-            : "本会话尚未建立 ZIP 索引，点 Check 在侧栏授权读取后自动检查。"))
+        fpEl("div", "fp-dir-hint", nativeReady
+          ? `本机写入助手已就绪（${nativePath}），Check 与批量下载直接落盘，无需打开侧栏。`
+          : nativeUnmounted
+            ? (native?.error || "外置盘未挂载，请先连接目标磁盘后再检查或下载。")
+            : canScanInBackground()
+              ? `本会话已就绪 · ${sessionStatus.sessionArchiveCount || 0} 个 ZIP，点 Check 直接后台查更。`
+              : sessionStatus?.sessionIndexError || (sessionStatus?.sessionIndexReady
+                ? REFRESH_COVERAGE_HINT
+                : "本会话尚未建立 ZIP 索引，点 Check 在侧栏授权读取后自动检查。"))
       );
       panel.append(well);
       return panel;
@@ -2598,7 +2666,7 @@
       const sub = fpEl("div", `fp-subtitle${isBusy ? " is-busy" : ""}`);
       const syncDot = fpEl(
         "span",
-        `fp-sync-dot${isBusy ? " is-busy" : dirSummary?.save?.permission === "granted" && dirSummary?.library?.permission === "granted" ? "" : " is-warn"}`
+        `fp-sync-dot${isBusy ? " is-busy" : (isNativeReady() || (dirSummary?.save?.permission === "granted" && dirSummary?.library?.permission === "granted")) ? "" : " is-warn"}`
       );
       const syncTime = fpFormatTime(dirSummary?.updatedAt || appState.lastScanAt);
       const subText = isBusy
@@ -2625,9 +2693,13 @@
       checkBtn.addEventListener("click", (event) => {
         event.stopPropagation();
         if (!event.isTrusted || isTaskBusy() || sessionStatus === null) return;
+        if (isNativeUnmounted()) {
+          showToast(getNativeState()?.error || "外置盘未挂载，请先连接目标磁盘。", "error");
+          return;
+        }
         if (canScanInBackground()) void checkInBackground();
         else if (sessionStatus.sessionIndexReady) showToast(REFRESH_COVERAGE_HINT, "info");
-        // 只在缺少会话快照时使用当前点击手势打开侧栏。
+        // 只在缺少会话快照且未启用本机助手时，使用当前点击手势打开侧栏。
         else void fpOpenSidePanel("scan");
       });
 
@@ -2661,10 +2733,17 @@
       bindDrag(header, card);
 
       const body = fpEl("div", "fp-body");
-      const dirsReady = dirSummary?.library?.permission === "granted" && dirSummary?.save?.permission === "granted";
-      const dirsBadgeText = dirsReady
-        ? `${Number(dirSummary.library.archiveCount || 0)} ZIP`
-        : "需授权";
+      const native = getNativeState();
+      const nativeReady = isNativeReady();
+      const nativeUnmounted = isNativeUnmounted();
+      const dirsReady = nativeReady || (dirSummary?.library?.permission === "granted" && dirSummary?.save?.permission === "granted");
+      const dirsBadgeText = nativeReady
+        ? `本地助手 · ${nativeLeafName(native)}`
+        : nativeUnmounted
+          ? "外置盘未挂载"
+          : dirsReady
+            ? `${Number(dirSummary.library.archiveCount || 0)} ZIP`
+            : "需授权";
 
       body.append(
         buildAccordionSection(
@@ -2729,7 +2808,8 @@
             oldValue?.sessionIndexBuiltAt !== newValue?.sessionIndexBuiltAt ||
             oldValue?.sessionArchiveCount !== newValue?.sessionArchiveCount ||
             JSON.stringify(oldValue?.sessionCoveredPrefixes) !== JSON.stringify(newValue?.sessionCoveredPrefixes) ||
-            oldValue?.sessionIndexError !== newValue?.sessionIndexError) {
+            oldValue?.sessionIndexError !== newValue?.sessionIndexError ||
+            JSON.stringify(oldValue?.native) !== JSON.stringify(newValue?.native)) {
           sessionSummaryRevision += 1;
           sessionStatus = newValue || { sessionIndexReady: false };
         }
