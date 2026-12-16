@@ -75,6 +75,7 @@ function createEnvironment({
   const fetchUrls = [];
   const sidePanelCalls = [];
   const scanProgress = [];
+  const localWrites = [];
   const offscreenCalls = [];
   let offscreenListener;
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { locks: createMockLocks() } });
@@ -130,6 +131,7 @@ function createEnvironment({
       local: {
         get: async () => structuredClone(local),
         set: async (value) => {
+          localWrites.push(structuredClone(value));
           local = { ...local, ...structuredClone(value) };
           if (value.wnacgDirSummaryV1) scanProgress.push(value.wnacgDirSummaryV1);
         }
@@ -320,6 +322,7 @@ function createEnvironment({
     sidePanelCalls,
     offscreenCalls,
     scanProgress,
+    localWrites,
     message(payload, sender = { tab: { id: 77, url: "https://www.wnacg.com/albums-index.html" } }) {
       return new Promise((respond) => assert.equal(messageListener(payload, sender, respond), true));
     },
@@ -1892,5 +1895,81 @@ test("浮窗批次拒绝外部来源与非显式批次参数", async () => {
   assert.equal((await batchMessage(env, null)).ok, false);
   assert.equal((await batchMessage(env, ["album:101"], "all")).ok, false);
   assert.equal(env.downloadCalls, 0);
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
+const addWatchMessage = (env, prefix, sender) => env.message({
+  type: "WNACG_BACKGROUND_ADD_WATCH", prefix, sourceTabId: 999
+}, sender);
+
+test("浮窗用发送标签快照添加关注，一次写入基线与候选，已覆盖时 Check 不打开侧栏", async () => {
+  const snapshotTabs = [];
+  const env = createEnvironment({ initialSession: scanSession(), readSnapshot(tabId) {
+    snapshotTabs.push(tabId);
+    return { url: "https://www.wnacg.com/albums-index.html", albums: [102, 101].map((aid) => ({
+      aid: String(aid), title: `后台漫画 ${aid}話`
+    })) };
+  }, scanFetch: async (url) => url.includes("download-index") ? new Response(downloadPage(102)) : new Response(scanPage(102)) });
+  await importBackground("floating-add-watch");
+  const result = await addWatchMessage(env, " 后台漫画 ");
+  assert.equal(result.ok, true);
+  assert.equal(result.totalAdded, 2);
+  assert.equal(result.sessionIndexNeedsRefresh, false);
+  assert.deepEqual(snapshotTabs, [77]);
+  const { watches, updates, activity } = env.local.wnacgStateV1;
+  assert.equal(watches[0].baselineAid, "102");
+  assert.deepEqual(updates.map(({ aid, watchId }) => [aid, watchId]), [["102", watches[0].id], ["101", watches[0].id]]);
+  assert.ok(activity.some((entry) => entry.message.includes("已添加关注“后台漫画”")));
+  const duplicate = await addWatchMessage(env, "后台漫画");
+  assert.equal(duplicate.ok, false);
+  assert.match(duplicate.message, /已在关注列表/);
+  assert.equal(env.localWrites.filter((value) => value.wnacgStateV1).length, 1);
+  assert.equal((await env.scanMessage()).ok, true);
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
+test("浮窗添加未覆盖的合集关注只读触发标签，明确要求刷新本地索引", async () => {
+  const collection = { sourceAid: "9000", items: [{ aid: "102", title: "新合集 1話" }, { aid: "103", title: "新合集 2話" }] };
+  const detailUrl = "https://www.wnacg.com/photos-index-aid-9000.html";
+  const env = createEnvironment({ collection, initialSession: scanSession(), readSnapshot(tabId) {
+    assert.equal(tabId, 12);
+    return { url: detailUrl, detailAid: "9000", title: "新合集", albums: [] };
+  } });
+  await importBackground("floating-add-uncovered");
+  const sender = { tab: { id: 12, url: detailUrl } };
+  assert.equal((await addWatchMessage(env, "  ", sender)).ok, false);
+  assert.equal((await addWatchMessage(env, "新合集", { tab: { id: 12, url: "https://evil.example/" } })).ok, false);
+  const result = await addWatchMessage(env, "新合集", sender);
+  assert.equal(result.ok, true);
+  assert.equal(result.sessionIndexNeedsRefresh, true);
+  assert.deepEqual(env.local.wnacgStateV1.watches[0].collectionBaselineChapterIds, ["102", "103"]);
+  assert.deepEqual(env.local.wnacgStateV1.updates.map(({ recordKey }) => recordKey), ["bundle:9000:102", "bundle:9000:103"]);
+  assert.ok(env.local.wnacgStateV1.updates.every((record) => !record.localCheckedAt));
+  assert.deepEqual(env.session[SESSION_INDEX_KEY].coveredPrefixes, [scanWatch.prefix]);
+  assert.equal((await env.scanMessage()).state, "session_index_missing");
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
+test("浮窗添加关注从标签第一页建基线，离屏解析并用已覆盖 ZIP 去重", async () => {
+  const initialSession = scanSession();
+  initialSession[SESSION_INDEX_KEY].entries[0][1].push({
+    fileName: "后台漫画 102話.zip", relativePath: "后台漫画/后台漫画 102話.zip", stem: "后台漫画 102話",
+    chapter: { label: "102话", tags: "", uncensored: false }
+  });
+  const env = createEnvironment({ initialSession, readSnapshot() {
+    return { url: "https://www.wnacg.com/albums-index-page-2-tag-42.html",
+      albums: [{ aid: "101", title: "后台漫画 101話" }] };
+  }, scanFetch: async (url) => {
+    if (url.includes("download-index")) return new Response(downloadPage(102));
+    return new Response(url.includes("page-3") ? "<html>末页</html>" : scanPage(102));
+  } });
+  await importBackground("floating-add-tag");
+  const result = await addWatchMessage(env, "后台漫画");
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.totalAdded, 1);
+  assert.equal(env.local.wnacgStateV1.watches[0].baselineAid, "102");
+  assert.deepEqual(env.local.wnacgStateV1.updates.map(({ aid, status }) => [aid, status]), [["102", "downloaded"], ["101", "pending"]]);
+  assert.equal(env.fetchUrls.filter((url) => url.includes("page-1-tag")).length, 1);
+  assert.deepEqual(env.offscreenCalls.map(({ reasons }) => reasons), [["DOM_PARSER"]]);
   assert.deepEqual(env.sidePanelOpenCalls, []);
 });

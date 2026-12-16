@@ -9,9 +9,10 @@ import {
   sanitizeFileName,
   truncateUtf8
 } from "./core.js";
+import { findLocalArchive, findUncensoredReplacement } from "./file-system.js";
 import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
-import { resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
+import { applyPreparedWatch, prepareWatch, readPageSnapshot, requireNewWatchPrefix, resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
 import {
   DIR_SUMMARY_KEY, EMPTY_PROGRESS, findSessionDownload, invalidateSessionArchive, isScanLocked, readSessionArchive,
   rememberSessionDownload, restoreArchiveIndex, setBackgroundScan, updateDirSummary, withCurrentSessionArchive, withScanLock
@@ -93,7 +94,7 @@ function mutateFilenamePaths(mutator) {
   return operation;
 }
 
-function validateSource(sender) {
+function validateSource(sender, { allowDetail = false } = {}) {
   try {
     const url = new URL(sender.tab?.url || sender.url || "");
     return (
@@ -102,7 +103,8 @@ function validateSource(sender) {
       (
         url.pathname === "/" ||
         url.pathname.startsWith("/albums") ||
-        url.pathname.startsWith("/search/")
+        url.pathname.startsWith("/search/") ||
+        (allowDetail && /^\/photos-index-aid-\d+\.html$/u.test(url.pathname))
       )
     );
   } catch {
@@ -1325,6 +1327,41 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
   });
 }
 
+async function handleBackgroundAddWatch({ prefix: value }, sender) {
+  if (!validateSource(sender, { allowDetail: true })) throw new Error("拒绝来自非 wnACG 列表页或详情页的关注请求。");
+  const prefix = typeof value === "string" ? value.trim() : "";
+  if (!prefix || prefix.length > 500) throw new Error("请输入有效的漫画标题前缀。");
+  return withScanLock(async () => {
+    const { watches } = await loadAppState();
+    requireNewWatchPrefix(watches, prefix);
+    const report = (current, total, label) => setBackgroundScan(true, { kind: "watch", progress: { current, total, label } });
+    try {
+      await report(0, 0, "正在建立关注基线…");
+      // 只读取发送消息的标签页，忽略消息中可伪造的 sourceTabId。
+      const snapshot = await readPageSnapshot(sender.tab?.id).catch(() => null);
+      const prepared = await prepareWatch({ prefix, snapshot, parseAlbums: parseScanAlbums, report });
+      const { snapshot: archive, directoryRevision } = await readSessionArchive();
+      const index = restoreArchiveIndex(archive, directoryRevision, [prepared.watch]);
+      const lookups = {
+        ...(index ? {
+          findLocalArchive: (...args) => findLocalArchive(index, ...args),
+          findLocalReplacement: (...args) => findUncensoredReplacement(index, ...args)
+        } : {}),
+        findRecordedDownload: (...args) => findSessionDownload(archive, ...args)
+      };
+      let totalAdded;
+      const commit = () => updateAppState((latest) => {
+        totalAdded = applyPreparedWatch(latest, prepared, lookups);
+      });
+      if (index) await withCurrentSessionArchive(archive, commit);
+      else await commit();
+      return { ok: true, totalAdded, sessionIndexNeedsRefresh: !index };
+    } finally {
+      await setBackgroundScan(false);
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handler = message?.type === QUICK_DOWNLOAD
     ? handleQuickDownload
@@ -1334,7 +1371,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ? handleOpenSidePanel
         : message?.type === "WNACG_BACKGROUND_SCAN" ? handleBackgroundScan
           : message?.type === "WNACG_GET_SESSION_SCAN_STATUS" ? getSessionScanStatus
-            : message?.type === "WNACG_FLOATING_BATCH_DOWNLOAD" ? handleFloatingBatchDownload : null;
+            : message?.type === "WNACG_FLOATING_BATCH_DOWNLOAD" ? handleFloatingBatchDownload
+              : message?.type === "WNACG_BACKGROUND_ADD_WATCH" ? handleBackgroundAddWatch : null;
   if (!handler) return false;
   const respondError = (error) => {
     const reason = readableDownloadException(error);

@@ -1,7 +1,7 @@
 import {
   WnacgParseError, buildBaselineFromDownloadItems, buildTagPageScanPlan,
   createUpdateCandidates, filterAlbumsAfterBaselines, findReachedBaselineIds,
-  findLongestPrefixMatch, parseAlbumListHtml, parseTagListingUrl,
+  findLongestPrefixMatch, normalizeTitle, parseAlbumListHtml, parseTagListingUrl,
   resolveDownloadItemsManifest, shouldInspectCollection
 } from "./core.js";
 import { findLocalArchive, findUncensoredReplacement } from "./file-system.js";
@@ -151,6 +151,7 @@ export async function collectCurrentPageMatches(snapshot, watches, {
   collectionCache = new Map(),
   hasLocalReplacement,
   parseAlbums = parseAlbumListHtml,
+  parsedPages = new Map(),
   report = () => {},
   scanTagPages = true
 } = {}) {
@@ -172,6 +173,8 @@ export async function collectCurrentPageMatches(snapshot, watches, {
     let albums;
     if (entry.page === currentPage) {
       albums = snapshot.albums;
+    } else if (parsedPages.has(entry.url)) {
+      albums = parsedPages.get(entry.url);
     } else {
       try {
         albums = await parseAlbums(await fetchText(entry.url), { baseUrl: entry.url });
@@ -187,6 +190,82 @@ export async function collectCurrentPageMatches(snapshot, watches, {
     collectedAlbums.push(...await expandMatchedCollections(albums, watches, collectionCache));
   }
   return { albums: collectedAlbums, pagesScanned: seenPageSignatures.size };
+}
+
+export function requireNewWatchPrefix(watches, prefix, editingId) {
+  if (watches.some((watch) => watch.id !== editingId && normalizeTitle(watch.prefix) === normalizeTitle(prefix))) {
+    throw new Error("该标题前缀已在关注列表中。");
+  }
+}
+
+export async function prepareWatch({ prefix, snapshot, previous, parseAlbums = parseAlbumListHtml, report = () => {} }) {
+  const collectionCache = new Map();
+  const parsedPages = new Map();
+  const now = new Date().toISOString();
+  const watch = {
+    id: previous?.id || crypto.randomUUID(), prefix, normalizedPrefix: normalizeTitle(prefix),
+    enabled: previous?.enabled ?? true, createdAt: previous?.createdAt || now, updatedAt: now
+  };
+  const baselineWatch = { ...watch, enabled: true };
+  const match = ({ title }) => Boolean(findLongestPrefixMatch(title, [baselineWatch]));
+  const detail = snapshot?.detailAid && normalizeTitle(snapshot.title).includes(watch.normalizedPrefix)
+    ? { aid: snapshot.detailAid, title: snapshot.title || prefix, url: snapshot.url } : null;
+  let baselineAlbum = detail;
+  let newestGlobal;
+  if (!baselineAlbum) {
+    let baselineAlbums = snapshot?.albums || [];
+    const firstTagPage = buildTagPageScanPlan(snapshot?.url, MAX_TAG_SCAN_PAGES)[0];
+    if (firstTagPage && parseTagListingUrl(snapshot.url)?.page !== 1) {
+      baselineAlbums = await parseAlbums(await fetchText(firstTagPage.url), { baseUrl: firstTagPage.url });
+      parsedPages.set(firstTagPage.url, baselineAlbums);
+    }
+    baselineAlbum = baselineAlbums.filter(match).sort((a, b) => Number(b.aid) - Number(a.aid))[0];
+    for (let page = 1; !baselineAlbum && page <= MAX_SCAN_PAGES; page += 1) {
+      await report(page, MAX_SCAN_PAGES, `正在查找“${prefix}”的当前章节`);
+      const albums = await loadAlbumPage(page, parseAlbums);
+      newestGlobal ||= albums[0];
+      baselineAlbum = albums.find(match);
+    }
+  }
+  let baseline;
+  if (baselineAlbum) {
+    const items = await resolveDownloadItems(baselineAlbum);
+    collectionCache.set(String(baselineAlbum.aid), Promise.resolve(items));
+    baseline = buildBaselineFromDownloadItems(baselineAlbum, items);
+  } else if (newestGlobal) {
+    baseline = { ...newestGlobal, kind: "global" };
+  } else {
+    throw new Error("栏目中没有可用的漫画条目。");
+  }
+
+  Object.assign(watch, {
+    baselineAid: baseline.aid, baselineKind: baseline.kind, baselineTitle: baseline.title,
+    isCollection: Boolean(baseline.isCollection), collectionBaselineAid: baseline.collectionBaselineAid || null,
+    collectionBaselineChapterIds: baseline.collectionBaselineChapterIds || null
+  });
+  // 基线和当前页导入共享父合集清单与标签首页，提交前先收齐候选。
+  const { albums, pagesScanned } = await collectCurrentPageMatches(detail ? { ...snapshot, albums: [detail] } : snapshot, [watch], {
+    includeCurrentPage: true, collectionCache, report, parseAlbums, parsedPages
+  });
+  return { watch, albums, pagesScanned };
+}
+
+export function applyPreparedWatch(state, { watch, albums, pagesScanned }, { editingId, ...archiveLookups } = {}) {
+  requireNewWatchPrefix(state.watches, watch.prefix, editingId);
+  if (editingId) {
+    state.watches = state.watches.map((item) => item.id === editingId ? watch : item);
+    addActivity(state, "info", `已更新关注“${watch.prefix}”并重新建立基线；原进度记录已保留。`);
+  } else {
+    state.watches.push(watch);
+    addActivity(state, "info", `已添加关注“${watch.prefix}”。`);
+  }
+  if (!albums.length) return 0;
+  const { records, added } = createUpdateCandidates({
+    albums, watchItems: [watch], existingRecords: state.updates, ...archiveLookups
+  });
+  state.updates = records;
+  if (added.length) addActivity(state, "success", `已从当前页面 ${pagesScanned || 1} 页加入 ${added.length} 个章节。`);
+  return added.length;
 }
 
 // 快照只供候选识别；扫描收齐结果后一次提交，避免中断时推进半轮基线。

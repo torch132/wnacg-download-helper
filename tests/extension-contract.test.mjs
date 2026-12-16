@@ -91,7 +91,8 @@ test("标签系列页跨页导入且最多扫描 15 页", async () => {
   assert.match(scan, /async function collectCurrentPageMatches/);
   assert.match(scan, /seenPageSignatures\.has\(signature\)/);
   assert.match(scan, /error instanceof WnacgParseError/);
-  assert.match(app, /await collectCurrentPageMatches\(currentPageSnapshot, \[watch\], \{[^}]*includeCurrentPage: true/);
+  assert.match(app, /await prepareWatch\(\{[^}]*snapshot: currentPageSnapshot/);
+  assert.match(scan, /includeCurrentPage: true/);
 });
 
 test("侧栏使用全宽全高响应式布局，不依赖新标签页", async () => {
@@ -148,7 +149,7 @@ test("侧栏以本地 ZIP 核对待下载项，原始进度只做显示折叠", 
 
 test("新增关注导入当前页面，下载选中不重复查重", async () => {
   const app = await read("app.js");
-  assert.match(app, /collectCurrentPageMatches\(currentPageSnapshot, \[watch\], \{[^}]*includeCurrentPage: true/);
+  assert.match(app, /applyPreparedWatch\(latest, prepared,/);
   const downloadStart = app.indexOf("async function downloadSelected()");
   const downloadEnd = app.indexOf("\nfunction updateKey", downloadStart);
   const downloadBody = app.slice(downloadStart, downloadEnd);

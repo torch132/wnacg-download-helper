@@ -1,17 +1,11 @@
 import {
   UPDATE_STATUS,
   WnacgParseError,
-  buildBaselineFromDownloadItems,
-  buildTagPageScanPlan,
   createUpdateCandidates,
-  findLongestPrefixMatch,
   formatBaselineLabel,
   isAllowedDownloadUrl,
   isSameVersionEquivalentUpdate,
-  normalizeTitle,
-  parseAlbumListHtml,
   parseDownloadPageHtml,
-  parseTagListingUrl,
   reconcileEquivalentChapterUpdates,
   splitTitleTags,
   transitionUpdate
@@ -42,8 +36,8 @@ import {
 import { SIDE_PANEL_INTENT_KEY, SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 
 import {
-  MAX_SCAN_PAGES, MAX_TAG_SCAN_PAGES, collectCurrentPageMatches, fetchText, loadAlbumPage,
-  readPageSnapshot, resolveDownloadItems, runUpdateScan
+  MAX_SCAN_PAGES, applyPreparedWatch, collectCurrentPageMatches, fetchText, prepareWatch,
+  readPageSnapshot, requireNewWatchPrefix, resolveDownloadItems, runUpdateScan
 } from "./update-scan.js";
 import {
   EMPTY_PROGRESS, invalidateSessionArchive, readSessionArchive, saveSessionArchive,
@@ -1114,13 +1108,11 @@ async function handleWatchSubmit(event) {
   const prefix = elements["watch-prefix-input"]?.value.trim();
   if (!prefix) return;
 
-  const normalizedPrefix = normalizeTitle(prefix);
-  const duplicate = state.watches.find(
-    (watch) =>
-      normalizeTitle(watch.prefix) === normalizedPrefix && watch.id !== editingWatchId
-  );
-  if (duplicate) {
-    showToast("该标题前缀已在关注列表中。", "warning");
+  const editingId = editingWatchId;
+  try {
+    requireNewWatchPrefix(state.watches, prefix, editingId);
+  } catch (error) {
+    showToast(readableError(error), "warning");
     return;
   }
 
@@ -1144,130 +1136,32 @@ async function handleWatchSubmit(event) {
   try {
     await refreshLocalArchiveIndex(false, [prefix]);
     await refreshCurrentPageSnapshot();
-    const baseline = await findBaseline(prefix);
-    const id = editingWatchId || crypto.randomUUID();
-    const previous = state.watches.find((watch) => watch.id === editingWatchId);
-    const watch = {
-      id,
-      prefix,
-      normalizedPrefix,
-      enabled: previous?.enabled ?? true,
-      baselineAid: baseline.aid,
-      collectionBaselineAid: baseline.collectionBaselineAid || null,
-      collectionBaselineChapterIds: baseline.collectionBaselineChapterIds || null,
-      baselineKind: baseline.kind,
-      baselineTitle: baseline.title,
-      isCollection: Boolean(baseline.isCollection),
-      createdAt: previous?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-
-    // 先以非持久化模式抓完当前页/标签页候选，成功后再在单次锁内原子落盘，避免中途报错留下半提交状态。
-    const tagImport = await collectCurrentPageMatches(currentPageSnapshot, [watch], {
-      includeCurrentPage: true, report: setScanProgress
+    const prepared = await prepareWatch({
+      prefix, snapshot: currentPageSnapshot,
+      previous: state.watches.find((watch) => watch.id === editingId), report: setScanProgress
     });
-    let imported = [];
+    const { watch, pagesScanned } = prepared;
+    let imported = 0;
     await commitState((latest) => {
-      if (editingWatchId) {
-        latest.watches = latest.watches.map((item) => (item.id === id ? watch : item));
-        addActivity(latest, "info", `已更新关注“${prefix}”并重新建立基线；原进度记录已保留。`);
-      } else {
-        latest.watches.push(watch);
-        addActivity(latest, "info", `已添加关注“${prefix}”。`);
-      }
-      if (tagImport.albums.length > 0) {
-        const result = createUpdateCandidates({
-          albums: tagImport.albums,
-          watchItems: [watch],
-          existingRecords: latest.updates,
-          findLocalArchive: localArchiveFor,
-          findLocalReplacement: localReplacementFor,
-          detectedAt: new Date().toISOString()
-        });
-        latest.updates = result.records;
-        imported = result.added;
-      }
-      if (imported.length > 0) {
-        addActivity(
-          latest,
-          "success",
-          `已从当前标签 ${tagImport.pagesScanned || 1} 页加入 ${imported.length} 个章节。`
-        );
-      }
+      imported = applyPreparedWatch(latest, prepared, {
+        editingId, findLocalArchive: localArchiveFor, findLocalReplacement: localReplacementFor
+      });
     });
     cancelWatchEdit();
     renderAll();
     showToast(
-      imported.length > 0
-        ? `已识别 ${tagImport.pagesScanned || 1} 页，共 ${imported.length} 个章节。`
-        : baseline.kind === "series"
+      imported > 0
+        ? `已识别 ${pagesScanned || 1} 页，共 ${imported} 个章节。`
+        : watch.baselineKind === "series"
           ? `基线已设为：${formatBaselineLabel(watch)}`
         : "20 页内未找到该漫画，已按当前最新 aid 建立时间边界。",
-      imported.length > 0 || baseline.kind === "series" ? "success" : "warning"
+      imported > 0 || watch.baselineKind === "series" ? "success" : "warning"
     );
   } catch (error) {
     showToast(readableError(error), "error");
   } finally {
     setBusy(false);
   }
-}
-
-async function findBaseline(prefix) {
-  let newestGlobal = null;
-  const temporaryWatch = { id: "baseline", prefix, enabled: true };
-  if (
-    currentPageSnapshot?.detailAid &&
-    normalizeTitle(currentPageSnapshot.title).includes(normalizeTitle(prefix))
-  ) {
-    return baselineFromAlbum({
-      aid: currentPageSnapshot.detailAid,
-      title: prefix,
-      url: currentPageSnapshot.url,
-      isCollection: false
-    });
-  }
-  const tagPlan = buildTagPageScanPlan(
-    currentPageSnapshot?.url,
-    MAX_TAG_SCAN_PAGES
-  );
-  const firstTagPage = tagPlan[0];
-  const currentTagPage = parseTagListingUrl(currentPageSnapshot?.url)?.page;
-  let baselineAlbums = currentPageSnapshot?.albums || [];
-  // 已位于标签第 1 页（无论 URL 是否带 page-1-）时直接复用当前快照，避免冗余抓页。
-  if (firstTagPage && currentTagPage !== 1) {
-    const html = await fetchText(firstTagPage.url);
-    baselineAlbums = parseAlbumListHtml(html, { baseUrl: firstTagPage.url });
-  }
-  const currentMatches = baselineAlbums
-    .filter(
-      (album) => findLongestPrefixMatch(album.title, [temporaryWatch]) === temporaryWatch
-    )
-    .sort((a, b) => Number(b.aid) - Number(a.aid));
-  if (currentMatches.length > 0) {
-    return baselineFromAlbum(currentMatches[0]);
-  }
-  for (let page = 1; page <= MAX_SCAN_PAGES; page += 1) {
-    setScanProgress(page, MAX_SCAN_PAGES, `正在查找“${prefix}”的当前章节`);
-    const albums = await loadAlbumPage(page);
-    if (!newestGlobal) newestGlobal = albums[0];
-    const match = albums.find(
-      (album) => findLongestPrefixMatch(album.title, [temporaryWatch]) === temporaryWatch
-    );
-    if (match) {
-      return baselineFromAlbum(match);
-    }
-  }
-  if (!newestGlobal) throw new Error("栏目中没有可用的漫画条目。");
-  return {
-    aid: newestGlobal.aid,
-    title: newestGlobal.title,
-    kind: "global"
-  };
-}
-
-async function baselineFromAlbum(album) {
-  const items = await resolveDownloadItems(album);
-  return buildBaselineFromDownloadItems(album, items);
 }
 
 function handleWatchListClick(event) {
