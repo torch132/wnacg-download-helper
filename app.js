@@ -77,6 +77,7 @@ let dirSummaryTimer = null;
 let lastDirSummaryWrittenAt = 0;
 let panelInitialized = false;
 let activePanelIntent = null;
+let pendingPanelIntent = null;
 let queuedPanelIntent = null;
 let panelTaskCompleted = false;
 let highlightedIntentElements = [];
@@ -246,7 +247,11 @@ function highlightIntentTargets(...targets) {
   }
 }
 
-function setPanelIntentBanner(message, tone = "info") {
+function syncPanelIntentActionState() {
+  setDisabled(elements["panel-intent-action"], busy || permissionPending);
+}
+
+function setPanelIntentBanner(message, tone = "info", action = null) {
   const banner = elements["panel-intent-banner"];
   if (!banner) return;
   banner.toggleAttribute("hidden", false);
@@ -254,13 +259,43 @@ function setPanelIntentBanner(message, tone = "info") {
   if (elements["panel-intent-text"]) {
     elements["panel-intent-text"].textContent = message;
   }
+  const hasAction = Boolean(action?.label);
+  elements["panel-intent-actions"]?.toggleAttribute("hidden", !hasAction);
+  if (elements["panel-intent-action"]) {
+    elements["panel-intent-action"].toggleAttribute("hidden", !hasAction);
+    if (hasAction) {
+      elements["panel-intent-action"].textContent = action.label;
+    }
+  }
+  syncPanelIntentActionState();
 }
 
 function hidePanelIntentBanner() {
   activePanelIntent = null;
+  pendingPanelIntent = null;
   panelTaskCompleted = false;
   clearIntentHighlights();
+  elements["panel-intent-actions"]?.toggleAttribute("hidden", true);
+  elements["panel-intent-action"]?.toggleAttribute("hidden", true);
   elements["panel-intent-banner"]?.toggleAttribute("hidden", true);
+}
+
+/**
+ * 当浮窗触发检查更新但本地漫画库尚未授权时，展示一键「授权并立即检查」横幅；
+ * 严格不在无用户手势上下文下静默调用 requestPermission / showDirectoryPicker。
+ */
+function promptScanAuthorizationBanner() {
+  pendingPanelIntent = "scan";
+  directoryDrawerUserToggled = true;
+  setDirectoryDrawerOpen(true);
+  const canQuickReauth = Boolean(libraryHandle && lastLibraryPermission === "prompt");
+  const actionLabel = canQuickReauth ? "授权目录并立即检查更新" : "选择漫画库并检查更新";
+  const bannerText = canQuickReauth
+    ? "点击下方按钮授权本地漫画库并立即检查更新；在 Chrome 弹窗中选择「每次访问都允许」可避免关闭侧栏后重复授权。"
+    : "检查更新前请先选择本地漫画库，授权完成后将立即自动开始检查更新。";
+  setPanelIntentBanner(bannerText, "warning", { label: actionLabel });
+  highlightIntentTargets(elements["panel-intent-action"], elements["choose-library-btn"]);
+  elements["panel-intent-action"]?.focus?.();
 }
 
 /**
@@ -268,11 +303,12 @@ function hidePanelIntentBanner() {
  * 严格遵守 Chrome User Activation 约束：不静默触发 showDirectoryPicker 或 requestPermission，
  * 避免无手势上下文下抛出 SecurityError。
  */
-function applyPanelIntent(payload) {
+function applyPanelIntent(payload, { fromColdStart = false } = {}) {
   const normalized = normalizePanelIntent(payload);
   if (!normalized) return;
   const { intent, prefix } = normalized;
   activePanelIntent = normalized;
+  pendingPanelIntent = null;
   panelTaskCompleted = false;
   clearIntentHighlights();
 
@@ -381,22 +417,38 @@ function applyPanelIntent(payload) {
   }
 
   if (intent === "scan") {
-    if (!libraryGranted) {
-      directoryDrawerUserToggled = true;
-      setDirectoryDrawerOpen(true);
-      highlightIntentTargets(elements["choose-library-btn"], elements["scan-btn"]);
+    const hasEnabledWatch = state.watches.some((watch) => watch.enabled);
+    if (!hasEnabledWatch) {
+      setActiveView("watches");
       setPanelIntentBanner(
-        "检查更新前请先授权本地漫画库，再点击右上角「检查更新」，完成后可直接关闭右侧侧栏，页面浮窗自动同步。",
+        "暂无已启用的关注漫画，请先添加并启用关注后再检查更新，完成后可直接关闭右侧侧栏。",
         "warning"
       );
-    } else {
-      highlightIntentTargets(elements["scan-btn"]);
-      elements["scan-btn"]?.focus?.();
+      return;
+    }
+    if (!libraryGranted) {
+      promptScanAuthorizationBanner();
+      return;
+    }
+    setActiveView("updates");
+    if (busy) {
       setPanelIntentBanner(
-        "点击右上角「检查更新」核对本地漫画库并扫描最新章节，完成后可直接关闭右侧侧栏，页面浮窗自动同步。",
+        "检查任务正在进行中，完成后可直接关闭右侧侧栏，页面浮窗实时同步。",
         "info"
       );
+      return;
     }
+    // 漫画库已处于 granted 态时无需再次点击，直接自动执行检查更新，完成后浮窗实时同步。
+    directoryDrawerUserToggled = true;
+    setDirectoryDrawerOpen(false);
+    setPanelIntentBanner(
+      "已自动开始检查更新，完成后可直接关闭侧栏，浮窗实时同步。",
+      "info"
+    );
+    void scanForUpdates({
+      allowPermissionRequest: false,
+      skipLibraryIndexRefresh: Boolean(fromColdStart && localArchiveIndex)
+    });
     return;
   }
 
@@ -486,7 +538,7 @@ async function init() {
   const startupIntent = queuedPanelIntent || storedIntent;
   queuedPanelIntent = null;
   if (startupIntent) {
-    applyPanelIntent(startupIntent);
+    applyPanelIntent(startupIntent, { fromColdStart: true });
   }
   scheduleDirSummarySync(true);
   if (imported.length > 0) {
@@ -715,6 +767,8 @@ function collectElements() {
     "panel-intent-banner",
     "panel-intent-dot",
     "panel-intent-text",
+    "panel-intent-actions",
+    "panel-intent-action",
     "panel-intent-dismiss",
     "select-all-updates",
     "download-selected-btn",
@@ -770,7 +824,7 @@ function bindEvents() {
   elements["watch-cancel-edit"]?.addEventListener("click", cancelWatchEdit);
   elements["watch-list"]?.addEventListener("click", handleWatchListClick);
   elements["watch-list"]?.addEventListener("change", handleWatchListChange);
-  elements["scan-btn"]?.addEventListener("click", scanForUpdates);
+  elements["scan-btn"]?.addEventListener("click", () => void scanForUpdates());
   elements["updates-list"]?.addEventListener("click", handleUpdateGroupToggle);
   elements["updates-list"]?.addEventListener("change", handleUpdateSelection);
   elements["select-all-updates"]?.addEventListener("change", handleSelectAll);
@@ -782,6 +836,7 @@ function bindEvents() {
     setActiveView("watches");
     elements["watch-prefix-input"]?.focus();
   });
+  elements["panel-intent-action"]?.addEventListener("click", handlePanelIntentAction);
   elements["panel-intent-dismiss"]?.addEventListener("click", hidePanelIntentBanner);
   globalThis.chrome?.storage?.onChanged?.addListener(handleStorageChanged);
   globalThis.chrome?.runtime?.onMessage?.addListener(handleRuntimeMessage);
@@ -906,9 +961,113 @@ async function loadAlbumPage(page) {
   return parseAlbumListHtml(html, { baseUrl: url });
 }
 
+async function areSameDirectories(first, second) {
+  if (!first || !second) return false;
+  if (first === second) return true;
+  try {
+    return Boolean(await first.isSameEntry?.(second));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 统一在用户手势内申请本地漫画库权限：
+ * 若漫画库与保存目录指向同一文件夹，则一次性申请 readwrite，避免同目录在查重与下载时重复弹窗；
+ * 若指向不同目录，仍严格只对漫画库申请只读 read 权限。
+ */
+async function requestLibraryReadAccess() {
+  if (!libraryHandle) return { granted: false };
+  const current = await queryLibraryPermission(libraryHandle);
+  if (current === "granted") return { granted: true };
+  if (current !== "prompt") return { granted: false };
+
+  if (directoryHandle && await areSameDirectories(libraryHandle, directoryHandle)) {
+    const savePermission = await queryDirectoryPermission(directoryHandle);
+    if (savePermission === "prompt") {
+      const saveGranted = await ensureDirectoryPermission(directoryHandle, true);
+      if (!saveGranted) {
+        await refreshDirectoryStatus();
+        return { granted: false };
+      }
+      await refreshDirectoryStatus();
+      if (await queryLibraryPermission(libraryHandle) === "granted") {
+        return { granted: true };
+      }
+    }
+  }
+  const granted = await ensureLibraryPermission(libraryHandle, true);
+  return { granted };
+}
+
+/**
+ * 当用户从浮窗点击 Check 触发待续检查并在侧栏完成授权后，立即无缝衔接执行检查更新，无需第二次点击。
+ */
+async function continuePendingScanIntent() {
+  if (pendingPanelIntent !== "scan") return false;
+  pendingPanelIntent = null;
+  directoryDrawerUserToggled = true;
+  setDirectoryDrawerOpen(false);
+  setActiveView("updates");
+  setPanelIntentBanner(
+    "目录已授权，正在自动检查更新，完成后可直接关闭侧栏，浮窗实时同步。",
+    "info"
+  );
+  await scanForUpdates({
+    allowPermissionRequest: false,
+    skipLibraryIndexRefresh: Boolean(localArchiveIndex)
+  });
+  return true;
+}
+
+async function handlePanelIntentAction() {
+  if (busy || permissionPending || pendingPanelIntent !== "scan") return;
+  permissionPending = true;
+  syncPanelIntentActionState();
+  let authorized = false;
+  try {
+    if (libraryHandle && await queryLibraryPermission(libraryHandle) === "prompt") {
+      const { granted } = await requestLibraryReadAccess();
+      if (!granted) {
+        await refreshLibraryStatus();
+        showToast("尚未完成目录授权，授权后将自动开始检查更新。", "warning");
+        return;
+      }
+      if (!await refreshLocalArchiveIndex(false, [], { permissionAlreadyGranted: true })) {
+        showToast("无法读取本地漫画库，请确认目录可用后重新选择。", "warning");
+        return;
+      }
+      authorized = true;
+    } else {
+      libraryHandle = await chooseLibraryDirectory();
+      if (await areSameDirectories(libraryHandle, directoryHandle)) {
+        await refreshDirectoryStatus();
+      }
+      if (!await refreshLocalArchiveIndex(false)) {
+        showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
+        return;
+      }
+      authorized = true;
+    }
+    if (authorized) {
+      renderAll();
+    }
+  } catch (error) {
+    if (error?.name !== "AbortError") showToast(readableError(error), "error");
+  } finally {
+    permissionPending = false;
+    syncPanelIntentActionState();
+  }
+  if (authorized) {
+    await continuePendingScanIntent();
+  }
+}
+
 async function handleDirectoryAction() {
   if (busy || permissionPending) return;
   permissionPending = true;
+  syncPanelIntentActionState();
+  let directoryUpdated = false;
   try {
     if (directoryHandle) {
       const permission = await queryDirectoryPermission(directoryHandle);
@@ -916,18 +1075,29 @@ async function handleDirectoryAction() {
         const granted = await ensureDirectoryPermission(directoryHandle, true);
         if (granted) {
           await refreshDirectoryStatus();
+          directoryUpdated = true;
           showToast("已恢复目录写入权限。", "success");
-          return;
         }
       }
     }
-    directoryHandle = await chooseDirectory();
-    await refreshDirectoryStatus();
-    showToast(`已选择目录：${directoryHandle.name}`, "success");
+    if (!directoryUpdated) {
+      directoryHandle = await chooseDirectory();
+      await refreshDirectoryStatus();
+      directoryUpdated = true;
+      showToast(`已选择目录：${directoryHandle.name}`, "success");
+    }
+    if (directoryUpdated && libraryHandle && await areSameDirectories(directoryHandle, libraryHandle)) {
+      const libraryReady = await refreshLocalArchiveIndex(false).catch(() => false);
+      if (libraryReady) renderAll();
+    }
   } catch (error) {
     if (error?.name !== "AbortError") showToast(readableError(error), "error");
   } finally {
     permissionPending = false;
+    syncPanelIntentActionState();
+  }
+  if (directoryUpdated && lastLibraryPermission === "granted") {
+    await continuePendingScanIntent();
   }
 }
 
@@ -999,29 +1169,42 @@ async function refreshDirectoryStatus() {
 async function handleLibraryAction() {
   if (busy || permissionPending) return;
   permissionPending = true;
+  syncPanelIntentActionState();
+  let authorized = false;
   try {
     if (libraryHandle) {
       const permission = await queryLibraryPermission(libraryHandle);
       if (permission === "prompt") {
-        if (await refreshLocalArchiveIndex(true)) {
+        const { granted } = await requestLibraryReadAccess();
+        if (granted && await refreshLocalArchiveIndex(false, [], { permissionAlreadyGranted: true })) {
+          authorized = true;
           renderAll();
           showToast("已恢复本地漫画库读取权限。", "success");
-          return;
         }
       }
     }
-    // 恢复授权未完成或需更换目录时，回落到目录选择器，避免被困在 prompt 态无法换选目录。
-    libraryHandle = await chooseLibraryDirectory();
-    if (!await refreshLocalArchiveIndex(false)) {
-      showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
-      return;
+    if (!authorized) {
+      // 恢复授权未完成或需更换目录时，回落到目录选择器，避免被困在 prompt 态无法换选目录。
+      libraryHandle = await chooseLibraryDirectory();
+      if (await areSameDirectories(libraryHandle, directoryHandle)) {
+        await refreshDirectoryStatus();
+      }
+      if (!await refreshLocalArchiveIndex(false)) {
+        showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
+        return;
+      }
+      authorized = true;
+      renderAll();
+      showToast(`已连接本地漫画库：${libraryHandle.name}`, "success");
     }
-    renderAll();
-    showToast(`已连接本地漫画库：${libraryHandle.name}`, "success");
   } catch (error) {
     if (error?.name !== "AbortError") showToast(readableError(error), "error");
   } finally {
     permissionPending = false;
+    syncPanelIntentActionState();
+  }
+  if (authorized) {
+    await continuePendingScanIntent();
   }
 }
 
@@ -1086,10 +1269,17 @@ function hasLocalReplacement(album, watch) {
   return Boolean(localReplacementFor(watch.prefix, album.title));
 }
 
-async function refreshLocalArchiveIndex(requestPermission = false, extraComicNames = []) {
+async function refreshLocalArchiveIndex(
+  requestPermission = false,
+  extraComicNames = [],
+  { permissionAlreadyGranted = false } = {}
+) {
   localArchiveIndex = null;
   localArchiveCount = 0;
-  if (!libraryHandle || !await ensureLibraryPermission(libraryHandle, requestPermission)) {
+  if (
+    !libraryHandle ||
+    (!permissionAlreadyGranted && !await ensureLibraryPermission(libraryHandle, requestPermission))
+  ) {
     await refreshLibraryStatus();
     return false;
   }
@@ -1399,30 +1589,62 @@ function cancelWatchEdit() {
   elements["watch-cancel-edit"]?.setAttribute("hidden", "");
 }
 
-async function scanForUpdates() {
-  if (busy) return;
+async function scanForUpdates({
+  allowPermissionRequest = true,
+  skipLibraryIndexRefresh = false
+} = {}) {
+  if (busy || permissionPending) return;
   const watches = state.watches.filter((watch) => watch.enabled);
   if (watches.length === 0) {
     showToast("请先添加并启用至少一个关注项。", "warning");
     return;
   }
 
-  setBusy(true, "正在核对本地漫画库…");
-  try {
-    if (!await refreshLocalArchiveIndex(true)) {
-      const message = elements["library-status"]?.dataset.state === "unavailable"
-        ? "本地漫画库暂时无法访问，请重新选择漫画库后再检查更新。"
-        : "请先选择并授权本地漫画库，再检查更新。";
-      showToast(message, "warning");
+  pendingPanelIntent = null;
+  if (!skipLibraryIndexRefresh) {
+    setBusy(true, "正在核对本地漫画库…");
+    try {
+      let permissionAlreadyGranted = false;
+      if (allowPermissionRequest && libraryHandle && await queryLibraryPermission(libraryHandle) === "prompt") {
+        const { granted } = await requestLibraryReadAccess();
+        if (!granted) {
+          await refreshLibraryStatus();
+          panelTaskCompleted = false;
+          setBusy(false);
+          if (activePanelIntent?.intent === "scan") {
+            promptScanAuthorizationBanner();
+          } else {
+            showToast("请先选择并授权本地漫画库，再检查更新。", "warning");
+          }
+          return;
+        }
+        permissionAlreadyGranted = true;
+      }
+      if (!await refreshLocalArchiveIndex(allowPermissionRequest, [], { permissionAlreadyGranted })) {
+        panelTaskCompleted = false;
+        setBusy(false);
+        // 自动检查期间若发现权限已回退为 prompt/missing，切回一键授权横幅，绝不无手势弹窗报错。
+        if (!allowPermissionRequest && activePanelIntent?.intent === "scan") {
+          promptScanAuthorizationBanner();
+          return;
+        }
+        const message = elements["library-status"]?.dataset.state === "unavailable"
+          ? "本地漫画库暂时无法访问，请重新选择漫画库后再检查更新。"
+          : "请先选择并授权本地漫画库，再检查更新。";
+        showToast(message, "warning");
+        return;
+      }
+    } catch (error) {
+      panelTaskCompleted = false;
+      showToast(`本地漫画库检查失败：${readableError(error)}`, "error");
       setBusy(false);
       return;
     }
-  } catch (error) {
-    showToast(`本地漫画库检查失败：${readableError(error)}`, "error");
-    setBusy(false);
-    return;
   }
 
+  if (activePanelIntent?.intent === "scan" && directoryDrawerOpen) {
+    setDirectoryDrawerOpen(false);
+  }
   setBusy(true, "正在检查更新…");
   const reachedBoundary = new Map(watches.map((watch) => [watch.id, false]));
   const newestMatches = new Map();
@@ -1606,6 +1828,7 @@ async function scanForUpdates() {
       hasWarnings ? "warning" : "success"
     );
   } catch (error) {
+    panelTaskCompleted = false;
     await commitState((latest) => {
       addActivity(latest, "error", `检查更新失败：${readableError(error)}`);
     });
@@ -2252,6 +2475,7 @@ function renderActions(visible = visibleUpdates()) {
   setDisabled(elements["scan-btn"], busy || state.watches.every((watch) => !watch.enabled));
   setDisabled(elements["choose-directory-btn"], busy);
   setDisabled(elements["choose-library-btn"], busy);
+  syncPanelIntentActionState();
 }
 
 function renderLastScan() {

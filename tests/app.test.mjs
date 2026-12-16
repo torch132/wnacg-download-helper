@@ -250,6 +250,8 @@ async function createSidePanelEnv({
   snapshot = null,
   mockFetch = null,
   library = null,
+  saveRoot: customSaveRoot = null,
+  showDirectoryPicker = null,
   activeTabUrl = `${SITE}/albums-index-cate-20.html`,
   tabsById = null
 } = {}) {
@@ -269,7 +271,11 @@ async function createSidePanelEnv({
   const runtimeListeners = new Set();
   const visits = [];
   const executedTabIds = [];
-  const saveRoot = makeRootDir("保存目录");
+  const saveRoot = customSaveRoot || makeRootDir("保存目录");
+  const idbHandles = new Map([
+    ["download-root", saveRoot],
+    ["comic-library-root", library]
+  ]);
 
   const dom = new MockElement("document");
   dom.body = new MockElement("body");
@@ -292,6 +298,7 @@ async function createSidePanelEnv({
 
   const original = {
     document: globalThis.document,
+    window: globalThis.window,
     location: globalThis.location,
     DOMParser: globalThis.DOMParser,
     chrome: globalThis.chrome,
@@ -303,6 +310,9 @@ async function createSidePanelEnv({
 
   globalThis.DOMParser = SimpleDOMParser;
   globalThis.location = { search: "" };
+  if (showDirectoryPicker) {
+    globalThis.window = { showDirectoryPicker };
+  }
 
   globalThis.setTimeout = (fn, delay, ...args) => {
     const timer = original.setTimeout(fn, delay, ...args);
@@ -326,13 +336,20 @@ async function createSidePanelEnv({
     open() {
       const req = {
         result: {
+          objectStoreNames: { contains: () => true },
           close() {},
           transaction() {
             return {
               objectStore() {
                 return {
                   get(key) {
-                    const r = { result: key === "download-root" ? saveRoot : library };
+                    const r = { result: idbHandles.get(key) ?? null };
+                    queueMicrotask(() => r.onsuccess?.());
+                    return r;
+                  },
+                  put(value, key) {
+                    idbHandles.set(key, value);
+                    const r = { result: key };
                     queueMicrotask(() => r.onsuccess?.());
                     return r;
                   }
@@ -452,6 +469,7 @@ async function createSidePanelEnv({
     },
     cleanup() {
       globalThis.document = original.document;
+      globalThis.window = original.window;
       globalThis.location = original.location;
       globalThis.DOMParser = original.DOMParser;
       globalThis.chrome = original.chrome;
@@ -1242,5 +1260,316 @@ test("Side Panel 冷启动消费 session intent、热态响应实时消息并同
     assert.equal(unsafeFallbackEnv.executedTabIds[0], 1, "非 wnACG 的 sourceTabId 不得被回退执行");
   } finally {
     unsafeFallbackEnv.cleanup();
+  }
+});
+
+test("Check(intent=scan) 在漫画库已授权时冷启动与热态消息均自动触发检查更新，无需第二次点击", async () => {
+  const categoryPageHtml = `<ul>
+    <li class="gallary_item"><div class="title"><a href="/photos-index-aid-9502.html" title="自动扫描漫 2話">自动扫描漫 2話</a></div></li>
+    <li class="gallary_item"><div class="title"><a href="/photos-index-aid-9500.html" title="自动扫描漫 1話">自动扫描漫 1話</a></div></li>
+  </ul>`;
+  let pageHits = 0;
+  const libRoot = makeRootDir("漫画库");
+
+  // 1. 冷启动：wnacgSidePanelIntent 为 scan 且漫画库已 granted -> 自动开始并完成检查
+  const coldEnv = await createSidePanelEnv({
+    library: libRoot,
+    initialSession: {
+      wnacgSidePanelIntent: {
+        intent: "scan",
+        prefix: "",
+        sourceTabId: 1,
+        createdAt: Date.now()
+      }
+    },
+    initial: {
+      watches: [{
+        id: "w-auto",
+        prefix: "自动扫描漫",
+        enabled: true,
+        baselineAid: "9500",
+        baselineKind: "series",
+        baselineTitle: "自动扫描漫 1話"
+      }]
+    },
+    mockFetch: async (url) => {
+      assert.equal(url, `${SITE}/albums-index-cate-20.html`);
+      pageHits += 1;
+      return new Response(categoryPageHtml);
+    }
+  });
+  try {
+    await coldEnv.flush();
+    assert.equal(pageHits, 1, "冷启动收到 scan 意图且已授权时应自动发起扫描");
+    assert.equal(coldEnv.state().updates.length, 1);
+    assert.equal(coldEnv.state().updates[0].aid, "9502");
+    assert.equal(coldEnv.id("directory-drawer").hidden, true);
+    assert.equal(coldEnv.id("panel-intent-action").hidden, true);
+    assert.equal(coldEnv.id("panel-intent-banner").dataset.tone, "success");
+
+    // 2. 热态：侧栏保持打开时再次收到 WNACG_SIDE_PANEL_INTENT(scan) -> 立即再次自动扫描
+    coldEnv.dispatchRuntimeMessage({
+      type: "WNACG_SIDE_PANEL_INTENT",
+      intent: "scan",
+      prefix: "",
+      sourceTabId: 1,
+      createdAt: Date.now()
+    });
+    await coldEnv.flush();
+    assert.equal(pageHits, 2, "热态收到 scan 意图且已授权时应自动再次发起扫描");
+    assert.equal(coldEnv.storageKey("wnacgDirSummaryV1").busy, false);
+  } finally {
+    coldEnv.cleanup();
+  }
+});
+
+test("Check(intent=scan) 在漫画库为 prompt 时不无手势请求权限，点击一键按钮或重新授权后立即继续检查更新", async () => {
+  const categoryHtml = `<ul>
+    <li class="gallary_item"><div class="title"><a href="/photos-index-aid-9602.html" title="一键授权漫 2話">一键授权漫 2話</a></div></li>
+    <li class="gallary_item"><div class="title"><a href="/photos-index-aid-9600.html" title="一键授权漫 1話">一键授权漫 1話</a></div></li>
+  </ul>`;
+
+  function makePromptHandle(name) {
+    let permission = "prompt";
+    const requestModes = [];
+    const handle = {
+      name,
+      requestModes,
+      setPermission(next) { permission = next; },
+      async queryPermission() { return permission; },
+      async requestPermission(opts) {
+        requestModes.push(opts?.mode);
+        permission = "granted";
+        return "granted";
+      },
+      async getDirectoryHandle() {
+        throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+      }
+    };
+    return handle;
+  }
+
+  // 1. 经由横幅主按钮 #panel-intent-action：1 次点击完成授权并自动继续扫描
+  const libA = makePromptHandle("只读漫画库");
+  const envA = await createSidePanelEnv({
+    library: libA,
+    initialSession: {
+      wnacgSidePanelIntent: { intent: "scan", sourceTabId: 1, createdAt: Date.now() }
+    },
+    initial: {
+      watches: [{
+        id: "w-p1",
+        prefix: "一键授权漫",
+        enabled: true,
+        baselineAid: "9600",
+        baselineKind: "series",
+        baselineTitle: "一键授权漫 1話"
+      }]
+    },
+    mockFetch: async () => new Response(categoryHtml)
+  });
+  try {
+    await envA.flush();
+    assert.deepEqual(libA.requestModes, [], "冷启动无用户手势时绝不得调用 requestPermission");
+    assert.equal(envA.visits.length, 0, "未授权前不应发起站点扫描");
+    assert.equal(envA.id("directory-drawer").hidden, false);
+    assert.equal(envA.id("panel-intent-action").hidden, false);
+    assert.equal(envA.id("panel-intent-action").textContent, "授权目录并立即检查更新");
+    assert.match(envA.id("panel-intent-text").textContent, /每次访问都允许/);
+
+    await envA.id("panel-intent-action").fire("click");
+    await envA.flush();
+    assert.deepEqual(libA.requestModes, ["read"], "独立漫画库应仅申请只读 read 权限且只弹窗一次");
+    assert.equal(envA.visits.length, 1, "授权成功后必须立刻自动执行检查更新，无需第二次点击");
+    assert.equal(envA.state().updates[0].aid, "9602");
+    assert.equal(envA.id("directory-drawer").hidden, true, "授权并开扫后应自动收起目录抽屉");
+    assert.equal(envA.id("panel-intent-action").hidden, true);
+    assert.equal(envA.id("panel-intent-banner").dataset.tone, "success");
+  } finally {
+    envA.cleanup();
+  }
+
+  // 2. 经由目录抽屉中的 #choose-library-btn（「重新授权」）：同样在授权后立即自动继续扫描
+  const libB = makePromptHandle("独立漫画库B");
+  const envB = await createSidePanelEnv({
+    library: libB,
+    initialSession: {
+      wnacgSidePanelIntent: { intent: "scan", sourceTabId: 1, createdAt: Date.now() }
+    },
+    initial: {
+      watches: [{
+        id: "w-p2",
+        prefix: "一键授权漫",
+        enabled: true,
+        baselineAid: "9600",
+        baselineKind: "series",
+        baselineTitle: "一键授权漫 1話"
+      }]
+    },
+    mockFetch: async () => new Response(categoryHtml)
+  });
+  try {
+    await envB.flush();
+    assert.deepEqual(libB.requestModes, []);
+    await envB.id("choose-library-btn").fire("click");
+    await envB.flush();
+    assert.deepEqual(libB.requestModes, ["read"]);
+    assert.equal(envB.visits.length, 1, "点击「重新授权」后也应直接续接待执行的检查更新");
+    assert.equal(envB.state().updates[0].aid, "9602");
+    assert.equal(envB.id("directory-drawer").hidden, true);
+  } finally {
+    envB.cleanup();
+  }
+
+  // 3. 漫画库为 missing 时，点击「选择漫画库并检查更新」调起选择器并在选完后直接检查更新
+  const pickerCalls = [];
+  const pickedLib = makeRootDir("新选漫画库");
+  const envMissing = await createSidePanelEnv({
+    library: null,
+    showDirectoryPicker: async (opts) => {
+      pickerCalls.push(opts?.mode);
+      return pickedLib;
+    },
+    initialSession: {
+      wnacgSidePanelIntent: { intent: "scan", sourceTabId: 1, createdAt: Date.now() }
+    },
+    initial: {
+      watches: [{
+        id: "w-miss",
+        prefix: "一键授权漫",
+        enabled: true,
+        baselineAid: "9600",
+        baselineKind: "series",
+        baselineTitle: "一键授权漫 1話"
+      }]
+    },
+    mockFetch: async () => new Response(categoryHtml)
+  });
+  try {
+    await envMissing.flush();
+    assert.deepEqual(pickerCalls, [], "无用户手势时绝不得调用 showDirectoryPicker");
+    assert.equal(envMissing.id("panel-intent-action").textContent, "选择漫画库并检查更新");
+    await envMissing.id("panel-intent-action").fire("click");
+    await envMissing.flush();
+    assert.deepEqual(pickerCalls, ["read"]);
+    assert.equal(envMissing.visits.length, 1);
+    assert.equal(envMissing.state().updates[0].aid, "9602");
+  } finally {
+    envMissing.cleanup();
+  }
+});
+
+test("漫画库与保存目录指向同一目录时，一次 readwrite 授权同步就绪双目录且不重复弹窗", async () => {
+  // 模拟同一物理文件夹在 IndexedDB 中保存的两个句柄（Chrome 对同路径 readwrite 授权后 read 自动为 granted）
+  let sharedRead = "prompt";
+  let sharedWrite = "prompt";
+  const prompts = [];
+  const makeSharedHandle = (tag) => ({
+    name: "Downloads",
+    async isSameEntry(other) { return Boolean(other && other.name === "Downloads"); },
+    async queryPermission(opts) {
+      return opts?.mode === "readwrite" ? sharedWrite : sharedRead;
+    },
+    async requestPermission(opts) {
+      prompts.push(`${tag}:${opts?.mode}`);
+      if (opts?.mode === "readwrite") {
+        sharedWrite = "granted";
+        sharedRead = "granted";
+      } else {
+        sharedRead = "granted";
+      }
+      return "granted";
+    },
+    async getDirectoryHandle() {
+      throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+    }
+  });
+  const sharedLib = makeSharedHandle("library");
+  const sharedSave = makeSharedHandle("save");
+
+  const env = await createSidePanelEnv({
+    library: sharedLib,
+    saveRoot: sharedSave,
+    initialSession: {
+      wnacgSidePanelIntent: { intent: "scan", sourceTabId: 1, createdAt: Date.now() }
+    },
+    initial: {
+      watches: [{
+        id: "w-same",
+        prefix: "同目录漫",
+        enabled: true,
+        baselineAid: "9700",
+        baselineKind: "series",
+        baselineTitle: "同目录漫 1話"
+      }]
+    },
+    mockFetch: async () => new Response(`<ul>
+      <li class="gallary_item"><div class="title"><a href="/photos-index-aid-9702.html" title="同目录漫 2話">同目录漫 2話</a></div></li>
+      <li class="gallary_item"><div class="title"><a href="/photos-index-aid-9700.html" title="同目录漫 1話">同目录漫 1話</a></div></li>
+    </ul>`)
+  });
+  try {
+    await env.flush();
+    assert.deepEqual(prompts, []);
+    await env.id("panel-intent-action").fire("click");
+    await env.flush();
+
+    assert.deepEqual(prompts, ["save:readwrite"], "同目录只应触发一次 readwrite 授权，不再对漫画库二次弹窗");
+    const summary = env.storageKey("wnacgDirSummaryV1");
+    assert.equal(summary.library.permission, "granted");
+    assert.equal(summary.save.permission, "granted");
+    assert.equal(env.visits.length, 1);
+    assert.equal(env.state().updates[0].aid, "9702");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("热态自动扫描期间若 Chrome 权限已回退为 prompt，安全退回一键授权横幅且不无手势弹窗", async () => {
+  let perm = "granted";
+  let requestCalled = 0;
+  const lib = {
+    name: "漫画库",
+    async queryPermission() { return perm; },
+    async requestPermission() {
+      requestCalled += 1;
+      throw Object.assign(new Error("SecurityError"), { name: "SecurityError" });
+    },
+    async getDirectoryHandle() {
+      throw Object.assign(new Error("not found"), { name: "NotFoundError" });
+    }
+  };
+  const env = await createSidePanelEnv({
+    library: lib,
+    initial: {
+      watches: [{
+        id: "w-revoked",
+        prefix: "回退漫",
+        enabled: true,
+        baselineAid: "9800",
+        baselineKind: "series",
+        baselineTitle: "回退漫 1話"
+      }]
+    }
+  });
+  try {
+    await env.flush();
+    // 模拟用户在浏览器设置中撤销权限后，再次从浮窗点击 Check
+    perm = "prompt";
+    env.dispatchRuntimeMessage({
+      type: "WNACG_SIDE_PANEL_INTENT",
+      intent: "scan",
+      sourceTabId: 1,
+      createdAt: Date.now()
+    });
+    await env.flush();
+
+    assert.equal(requestCalled, 0, "自动触发扫描不得在无手势上下文下调用 requestPermission");
+    assert.equal(env.id("panel-intent-banner").dataset.tone, "warning");
+    assert.equal(env.id("panel-intent-action").hidden, false);
+    assert.equal(env.id("panel-intent-action").textContent, "授权目录并立即检查更新");
+    assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
+  } finally {
+    env.cleanup();
   }
 });

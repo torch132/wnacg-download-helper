@@ -726,9 +726,9 @@ body[data-busy] .command-band {
 /* ===== 3b. Floating-Card Side Panel Intent Banner ===== */
 .panel-intent-banner {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 14px;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 14px;
   background: var(--accent-soft);
   border-bottom: 1px solid var(--accent-border);
   color: var(--accent);
@@ -748,9 +748,18 @@ body[data-busy] .command-band {
   color: var(--success);
 }
 
+.panel-intent-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
 .panel-intent-dot {
   width: 6.5px;
   height: 6.5px;
+  margin-top: 5px;
   flex: 0 0 6.5px;
   border-radius: 50%;
   background: currentColor;
@@ -760,6 +769,7 @@ body[data-busy] .command-band {
   flex: 1 1 auto;
   min-width: 0;
   font-weight: 550;
+  overflow-wrap: anywhere;
 }
 
 .panel-intent-dismiss {
@@ -775,6 +785,21 @@ body[data-busy] .command-band {
 .panel-intent-dismiss:hover:not(:disabled) {
   background: var(--bg-surface);
   color: var(--text-primary);
+}
+
+.panel-intent-actions {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.panel-intent-action {
+  width: 100%;
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 650;
 }
 
 .is-intent-highlight {

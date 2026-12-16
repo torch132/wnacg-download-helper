@@ -130,9 +130,14 @@
       </section>
 
       <div id="panel-intent-banner" class="panel-intent-banner" role="status" aria-live="polite" hidden>
-        <span id="panel-intent-dot" class="panel-intent-dot" aria-hidden="true"></span>
-        <span id="panel-intent-text" class="panel-intent-text">已从 wnACG 浮窗呼出，完成后可直接关闭右侧侧栏，页面浮窗自动同步。</span>
-        <button id="panel-intent-dismiss" class="button button-ghost button-compact panel-intent-dismiss" type="button">收起</button>
+        <div class="panel-intent-head">
+          <span id="panel-intent-dot" class="panel-intent-dot" aria-hidden="true"></span>
+          <span id="panel-intent-text" class="panel-intent-text">已从 wnACG 浮窗呼出，完成后可直接关闭右侧侧栏，页面浮窗自动同步。</span>
+          <button id="panel-intent-dismiss" class="button button-ghost button-compact panel-intent-dismiss" type="button">收起</button>
+        </div>
+        <div id="panel-intent-actions" class="panel-intent-actions" hidden>
+          <button id="panel-intent-action" class="button button-accent button-compact panel-intent-action" type="button" hidden>授权目录并立即检查更新</button>
+        </div>
       </div>
 
       <div class="view-tabs-wrap">

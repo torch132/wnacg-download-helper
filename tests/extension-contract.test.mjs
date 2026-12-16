@@ -299,6 +299,7 @@ test("下载主按钮已置顶至更新队列上方，页面浮窗通过原生 S
   assert.ok(downloadBtnIndex !== -1 && updatesListIndex !== -1, "应同时存在下载按钮与更新列表");
   assert.ok(downloadBtnIndex < updatesListIndex, "#download-selected-btn 必须位于 #updates-list 之前");
   assert.match(html, /id="panel-intent-banner"/);
+  assert.match(html, /id="panel-intent-action"/);
   assert.doesNotMatch(html, /<footer class="updates-dock"/, "不应再残留底部 updates-dock");
 
   assert.match(content, /attachShadow\(\{ mode: "open" \}\)/);
