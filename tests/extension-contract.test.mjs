@@ -286,9 +286,10 @@ test("更新话数按漫画默认收起并惰性渲染，清理废弃模板与�
   assert.doesNotMatch(css, /\.toast\.is-(?:success|warning|error)/, "不应再残留无用 .toast.is-* 选择器");
 });
 
-test("下载主按钮已置顶至更新队列上方，且页面浮窗采用 Shadow DOM 与单实例小弹窗协同", async () => {
-  const [html, content, background, app] = await Promise.all([
+test("下载主按钮已置顶至更新队列上方，页面浮窗通过原生 Side Panel 协同且无旧弹窗代码残留", async () => {
+  const [html, css, content, background, app] = await Promise.all([
     read("app.html"),
+    read("styles.css"),
     read("content-script.js"),
     read("background.js"),
     read("app.js"),
@@ -297,26 +298,40 @@ test("下载主按钮已置顶至更新队列上方，且页面浮窗采用 Shad
   const updatesListIndex = html.indexOf('id="updates-list"');
   assert.ok(downloadBtnIndex !== -1 && updatesListIndex !== -1, "应同时存在下载按钮与更新列表");
   assert.ok(downloadBtnIndex < updatesListIndex, "#download-selected-btn 必须位于 #updates-list 之前");
-  assert.match(html, /id="popup-intent-banner"/);
+  assert.match(html, /id="panel-intent-banner"/);
   assert.doesNotMatch(html, /<footer class="updates-dock"/, "不应再残留底部 updates-dock");
 
   assert.match(content, /attachShadow\(\{ mode: "open" \}\)/);
   assert.match(content, /wnacg-helper-floating-root/);
-  assert.match(content, /WNACG_OPEN_POPUP/);
+  assert.match(content, /WNACG_OPEN_SIDE_PANEL/);
   assert.match(content, /wnacg-state-write/);
   assert.match(content, /wnacgFloatingUiV1/);
   assert.match(content, /wnacgDirSummaryV1/);
   assert.match(content, /fp-header-check/);
   assert.match(content, /checkBtn\.setAttribute\("aria-label", "检查更新"\)/);
-  assert.match(content, /fpOpenPopup\("scan"\)/);
+  assert.match(content, /fpOpenSidePanel\("scan"\)/);
   assert.doesNotMatch(content, /innerHTML\s*=/);
 
-  assert.match(background, /WNACG_OPEN_POPUP/);
-  assert.match(background, /WNACG_POPUP_INTENT/);
-  assert.match(background, /wnacgPopupWindowId/);
-  assert.match(background, /chrome\.windows\?\.onRemoved/);
+  assert.match(background, /WNACG_OPEN_SIDE_PANEL/);
+  assert.match(background, /WNACG_SIDE_PANEL_INTENT/);
+  assert.match(background, /wnacgSidePanelIntent/);
+  assert.match(background, /chrome\.sidePanel\.open\(/);
 
   assert.match(app, /wnacgDirSummaryV1/);
-  assert.match(app, /WNACG_POPUP_INTENT/);
-  assert.match(app, /sourceTabId/);
+  assert.match(app, /WNACG_SIDE_PANEL_INTENT/);
+  assert.match(app, /wnacgSidePanelIntent/);
+
+  // 零残留验证：所有运行时文件中不得再出现独立弹窗旧代码
+  const runtimeBundle = [html, css, content, background, app].join("\n");
+  for (const legacy of [
+    /WNACG_OPEN_POPUP/,
+    /WNACG_POPUP_INTENT/,
+    /wnacgPopupWindowId/,
+    /windows\.create/,
+    /mode=popup/,
+    /data-surface="popup"/,
+    /popup-intent-banner/,
+  ]) {
+    assert.doesNotMatch(runtimeBundle, legacy, `运行时代码中不应残留旧弹窗标识：${legacy}`);
+  }
 });

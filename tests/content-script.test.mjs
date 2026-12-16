@@ -7,9 +7,14 @@ const CONTENT_SCRIPT_PATH = new URL("../content-script.js", import.meta.url);
 
 /**
  * 构建轻量 DOM / ShadowRoot / Chrome API 沙箱，用于真实执行 content-script.js
- * 并验证悬浮卡片顶栏 Check 按钮的渲染、防拖拽冒泡、忙碌态与 WNACG_OPEN_POPUP 派发行为。
+ * 并验证悬浮卡片顶栏 Check/侧栏按钮渲染、防拖拽冒泡、isTrusted 校验、忙碌态与 WNACG_OPEN_SIDE_PANEL 派发行为。
  */
-function createContentEnv({ initialState = {}, initialDirSummary = null, initialFloatingUi = {} } = {}) {
+function createContentEnv({
+  initialState = {},
+  initialDirSummary = null,
+  initialFloatingUi = {},
+  sendMessageImpl = null
+} = {}) {
   const store = {
     wnacgStateV1: structuredClone(initialState),
     wnacgDirSummaryV1: structuredClone(initialDirSummary),
@@ -298,6 +303,7 @@ function createContentEnv({ initialState = {}, initialDirSummary = null, initial
     runtime: {
       async sendMessage(msg) {
         sentMessages.push({ ...msg });
+        if (sendMessageImpl) return sendMessageImpl(msg);
         return { ok: true };
       },
       onMessage: {
@@ -370,7 +376,7 @@ function createContentEnv({ initialState = {}, initialDirSummary = null, initial
   };
 }
 
-test("浮窗顶栏常驻 Check 按钮：手风琴全折仍可见、点击不触发拖拽并派发 intent=scan", async () => {
+test("浮窗顶栏常驻 Check 与侧栏按钮：手风琴全折仍可见、拒绝伪造点击并派发 WNACG_OPEN_SIDE_PANEL", async () => {
   const env = createContentEnv({
     initialState: { watches: [{ id: "w1", prefix: "样本漫画", enabled: true }], updates: [], activity: [] },
     initialDirSummary: {
@@ -380,7 +386,7 @@ test("浮窗顶栏常驻 Check 按钮：手风琴全折仍可见、点击不触�
       busyText: "",
       progress: { current: 0, total: 0, label: "" }
     },
-    // 全部手风琴折叠，验证 Check 按钮仍在 Header 可直接触达
+    // 全部手风琴折叠，验证 Check 与打开侧栏按钮仍在 Header 可直接触达
     initialFloatingUi: { minimized: false, openSections: [] }
   });
   await env.load();
@@ -393,15 +399,16 @@ test("浮窗顶栏常驻 Check 按钮：手风琴全折仍可见、点击不触�
   const actions = host.shadowRoot.querySelector(".fp-header-actions");
   assert.ok(card && header && actions, "应渲染浮窗卡片与顶栏操作区");
 
-  // 确认顺序：[Check] [打开本地小弹窗] [最小化]
+  // 确认顺序：[Check] [打开侧栏] [最小化]
   assert.equal(actions.children.length, 3);
-  const [checkBtn, popBtn, minBtn] = actions.children;
+  const [checkBtn, sidePanelBtn, minBtn] = actions.children;
   assert.equal(checkBtn.classList.contains("fp-header-check"), true);
   assert.equal(checkBtn.getAttribute("aria-label"), "检查更新");
   assert.equal(checkBtn.title, "检查更新");
   assert.equal(checkBtn.textContent, "Check");
   assert.equal(checkBtn.disabled, false);
-  assert.equal(popBtn.getAttribute("aria-label"), "打开本地小弹窗");
+  assert.equal(sidePanelBtn.getAttribute("aria-label"), "打开侧栏");
+  assert.equal(sidePanelBtn.title, "打开侧栏");
   assert.equal(minBtn.getAttribute("aria-label"), "最小化为角落胶囊");
 
   // 在 Check 按钮上触发 pointerdown 必须阻断冒泡且绝不启动拖拽
@@ -416,13 +423,24 @@ test("浮窗顶栏常驻 Check 按钮：手风琴全折仍可见、点击不触�
   header.dispatchEvent({ type: "pointerup", button: 0, pointerId: 2, clientX: 920, clientY: 90 });
   assert.equal(card.classList.contains("is-dragging"), false);
 
-  // 点击 Check 按钮应通过 WNACG_OPEN_POPUP 发送 intent: "scan"
-  const clickEvt = { type: "click" };
+  // 非受信任合成点击必须被拦截，确保 Chrome Side Panel 仅在真实用户手势下唤起
+  checkBtn.dispatchEvent({ type: "click", isTrusted: false });
+  sidePanelBtn.dispatchEvent({ type: "click", isTrusted: false });
+  await env.flush();
+  assert.deepEqual(env.sentMessages, []);
+
+  // 真实点击 Check 按钮应通过 WNACG_OPEN_SIDE_PANEL 发送 intent: "scan"
+  const clickEvt = { type: "click", isTrusted: true };
   checkBtn.dispatchEvent(clickEvt);
   await env.flush();
   assert.equal(clickEvt.propagationStopped, true, "Check 按钮 click 应阻止冒泡");
+
+  // 真实点击打开侧栏按钮应发送 intent: "manage"
+  sidePanelBtn.dispatchEvent({ type: "click", isTrusted: true });
+  await env.flush();
   assert.deepEqual(env.sentMessages, [
-    { type: "WNACG_OPEN_POPUP", intent: "scan", prefix: "" }
+    { type: "WNACG_OPEN_SIDE_PANEL", intent: "scan", prefix: "" },
+    { type: "WNACG_OPEN_SIDE_PANEL", intent: "manage", prefix: "" }
   ]);
 });
 
@@ -448,8 +466,8 @@ test("浮窗顶栏 Check 按钮在 wnacgDirSummaryV1.busy=true 时进入忙碌�
   assert.equal(busyBtn.getAttribute("aria-busy"), "true");
   assert.equal(busyBtn.title, "Checking...");
 
-  // 忙碌态点击不应重复拉起弹窗
-  busyBtn.dispatchEvent({ type: "click" });
+  // 忙碌态点击不应重复拉起侧栏
+  busyBtn.dispatchEvent({ type: "click", isTrusted: true });
   await env.flush();
   assert.deepEqual(env.sentMessages, []);
 
@@ -468,9 +486,54 @@ test("浮窗顶栏 Check 按钮在 wnacgDirSummaryV1.busy=true 时进入忙碌�
   assert.equal(idleBtn.getAttribute("aria-busy"), "false");
   assert.equal(idleBtn.title, "检查更新");
 
-  idleBtn.dispatchEvent({ type: "click" });
+  idleBtn.dispatchEvent({ type: "click", isTrusted: true });
   await env.flush();
   assert.deepEqual(env.sentMessages, [
-    { type: "WNACG_OPEN_POPUP", intent: "scan", prefix: "" }
+    { type: "WNACG_OPEN_SIDE_PANEL", intent: "scan", prefix: "" }
   ]);
+});
+
+test("浮窗目录区使用原生侧栏文案，且自动展开失败时显示非阻塞引导 Toast", async () => {
+  const env = createContentEnv({
+    initialState: { watches: [], updates: [], activity: [] },
+    initialDirSummary: {
+      library: { name: "Downloads", permission: "granted", archiveCount: 5 },
+      save: { name: "Downloads", permission: "granted" },
+      busy: false,
+      busyText: "",
+      progress: { current: 0, total: 0, label: "" }
+    },
+    initialFloatingUi: { minimized: false, openSections: ["dirs"] },
+    sendMessageImpl: async () => ({
+      ok: false,
+      error: "sidePanel.open() may only be called in response to a user gesture."
+    })
+  });
+  await env.load();
+
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  const dirActions = shadow.querySelector(".fp-dir-actions");
+  assert.ok(dirActions, "展开 dirs 手风琴后应渲染目录操作区");
+  const dirButtons = dirActions.querySelectorAll("button");
+  assert.deepEqual(
+    dirButtons.map((btn) => btn.textContent),
+    ["侧栏查重 / 授权目录", "侧栏检查更新"]
+  );
+  const hint = shadow.querySelector(".fp-dir-hint");
+  assert.equal(
+    hint.textContent,
+    "目录授权、本地查重与无修正写盘在浏览器右侧侧栏中完成，完成后可直接关闭侧栏，浮窗自动同步。"
+  );
+
+  dirButtons[0].dispatchEvent({ type: "click", isTrusted: true });
+  await env.flush();
+  assert.deepEqual(env.sentMessages, [
+    { type: "WNACG_OPEN_SIDE_PANEL", intent: "verify-dirs", prefix: "" }
+  ]);
+  const toastRegion = env.document.getElementById("wnacg-helper-toast-region");
+  assert.ok(toastRegion, "展开失败时应渲染非阻塞 Toast 容器");
+  assert.equal(
+    toastRegion.children[0].textContent,
+    "无法自动展开侧栏，请点击浏览器右上角扩展图标打开"
+  );
 });

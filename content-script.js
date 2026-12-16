@@ -2,7 +2,7 @@
   const QUICK_DOWNLOAD = "WNACG_QUICK_DOWNLOAD";
   const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
   const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
-  const OPEN_POPUP = "WNACG_OPEN_POPUP";
+  const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
   const STORAGE_KEY = "wnacgStateV1";
   const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
   const FLOATING_UI_KEY = "wnacgFloatingUiV1";
@@ -224,7 +224,7 @@
    * Shadow DOM 悬浮卡片（方案 A）
    * - 与 wnACG 宿主页面 CSS 完全隔离，严禁使用 innerHTML；
    * - 通过 navigator.locks("wnacg-state-write") 与侧栏/后台共享写锁；
-   * - 文件系统授权、本地查重与无修正替换统一通过 WNACG_OPEN_POPUP 交由临时小弹窗完成。
+   * - 文件系统授权、本地查重与无修正替换统一通过 WNACG_OPEN_SIDE_PANEL 唤起原生侧栏完成。
    * ===================================================================== */
 
   const DEFAULT_FLOATING_UI = Object.freeze({
@@ -1663,11 +1663,10 @@
       return svg;
     }
     const svg = svgEl("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
-    if (kind === "popup") {
+    if (kind === "sidepanel") {
       svg.append(
-        svgEl("path", { d: "M14 4h6v6" }),
-        svgEl("path", { d: "M10 14 20 4" }),
-        svgEl("path", { d: "M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5" })
+        svgEl("rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }),
+        svgEl("line", { x1: "15", y1: "4", x2: "15", y2: "20" })
       );
     } else if (kind === "minimize") {
       svg.append(svgEl("line", { x1: "5", y1: "12", x2: "19", y2: "12" }));
@@ -1744,7 +1743,7 @@
 
   /**
    * 复用与 storage.js 一致的 wnacg-state-write 锁对 wnacgStateV1 做局部原子更新，
-   * 防止浮窗与后台/临时小弹窗并发写入时互相覆盖终态进度。
+   * 防止浮窗与后台/侧栏并发写入时互相覆盖终态进度。
    */
   async function fpMutateAppState(mutator) {
     return fpWithStateLock(async () => {
@@ -1758,18 +1757,22 @@
     });
   }
 
-  async function fpOpenPopup(intent = "manage", prefix = "") {
+  /**
+   * 借助真实用户点击手势通知后台同步调用 chrome.sidePanel.open() 展开原生侧栏；
+   * 若展开失败，给出非阻塞指引而不静默失败。
+   */
+  async function fpOpenSidePanel(intent = "manage", prefix = "") {
     try {
       const response = await chrome.runtime.sendMessage({
-        type: OPEN_POPUP,
+        type: OPEN_SIDE_PANEL,
         intent,
         prefix
       });
       if (!response?.ok) {
-        throw new Error(response?.message || "无法打开临时小弹窗。");
+        throw new Error(response?.error || response?.message || "无法自动展开侧栏。");
       }
-    } catch (error) {
-      showToast(`打开小弹窗失败：${error?.message || String(error)}`, "error");
+    } catch {
+      showToast("无法自动展开侧栏，请点击浏览器右上角扩展图标打开", "error");
     }
   }
 
@@ -2003,8 +2006,8 @@
         `fp-dock-dir-dot ${savePerm === "granted" ? "is-online" : savePerm === "prompt" ? "is-warn" : savePerm === "denied" || savePerm === "unavailable" ? "is-error" : ""}`
       );
       const dirText = savePerm === "granted" && saveName
-        ? `写入 ${saveName} · 弹窗写盘`
-        : "保存目录待授权 · 弹窗写盘";
+        ? `写入 ${saveName} · 侧栏写盘`
+        : "保存目录待授权 · 侧栏写盘";
       dirLine.append(dirDot, document.createTextNode(dirText));
       summary.append(counts, dirLine);
 
@@ -2015,8 +2018,9 @@
         fpIcon("download"),
         fpEl("span", "", selected.length > 0 ? `下载选中项 (${selected.length})` : "下载选中项")
       );
-      dlBtn.addEventListener("click", () => {
-        void fpOpenPopup("download");
+      dlBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        void fpOpenSidePanel("download");
       });
       row1.append(summary, dlBtn);
 
@@ -2056,8 +2060,9 @@
       retryBtn.type = "button";
       retryBtn.disabled = failed.length === 0 || isBusy;
       retryBtn.append(fpIcon("retry"), fpEl("span", "", failed.length > 0 ? `重试 ${failed.length}` : "重试"));
-      retryBtn.addEventListener("click", () => {
-        void fpOpenPopup("retry");
+      retryBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        void fpOpenSidePanel("retry");
       });
 
       const ignoreBtn = fpEl("button", `fp-btn ${confirmIgnorePending ? "fp-btn-danger-soft" : "fp-btn-ghost"}`);
@@ -2192,6 +2197,7 @@
       submit.type = "submit";
       form.addEventListener("submit", (event) => {
         event.preventDefault();
+        if (!event.isTrusted) return;
         const prefix = input.value.trim();
         if (!prefix) {
           input.focus();
@@ -2199,13 +2205,13 @@
         }
         watchPrefixDraft = "";
         input.value = "";
-        void fpOpenPopup("add-watch", prefix);
+        void fpOpenSidePanel("add-watch", prefix);
       });
       form.append(input, submit);
       panel.append(form);
 
       if (appState.watches.length === 0) {
-        panel.append(fpEl("div", "fp-empty", "暂无关注漫画，提交前缀后将在临时小弹窗完成查重与建基线。"));
+        panel.append(fpEl("div", "fp-empty", "暂无关注漫画，提交前缀后将在右侧侧栏完成查重与建基线。"));
         return panel;
       }
 
@@ -2332,7 +2338,7 @@
         const cur = Number(dirSummary.progress?.current || 0);
         const tot = Number(dirSummary.progress?.total || 0);
         const pct = tot > 0 ? Math.max(0, Math.min(100, Math.round((cur / tot) * 100))) : 25;
-        prog.append(fpEl("div", "fp-dir-progress-text", dirSummary.progress?.label || dirSummary.busyText || "弹窗任务进行中…"));
+        prog.append(fpEl("div", "fp-dir-progress-text", dirSummary.progress?.label || dirSummary.busyText || "侧栏任务进行中…"));
         const track = fpEl("div", "fp-progress-track");
         const bar = fpEl("span", "fp-progress-bar");
         bar.style.width = `${pct}%`;
@@ -2342,21 +2348,23 @@
       }
 
       const actions = fpEl("div", "fp-dir-actions");
-      const verifyBtn = fpEl("button", "fp-btn fp-btn-accent", "本地查重 / 授权目录 ↗");
+      const verifyBtn = fpEl("button", "fp-btn fp-btn-accent", "侧栏查重 / 授权目录");
       verifyBtn.type = "button";
-      verifyBtn.addEventListener("click", () => {
-        void fpOpenPopup("verify-dirs");
+      verifyBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        void fpOpenSidePanel("verify-dirs");
       });
-      const scanBtn = fpEl("button", "fp-btn fp-btn-secondary", "检查更新 ↗");
+      const scanBtn = fpEl("button", "fp-btn fp-btn-secondary", "侧栏检查更新");
       scanBtn.type = "button";
-      scanBtn.addEventListener("click", () => {
-        void fpOpenPopup("scan");
+      scanBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted) return;
+        void fpOpenSidePanel("scan");
       });
       actions.append(verifyBtn, scanBtn);
 
       well.append(
         actions,
-        fpEl("div", "fp-dir-hint", "目录授权、本地查重与无修正写盘在临时小弹窗中完成，同步后可随时关闭。")
+        fpEl("div", "fp-dir-hint", "目录授权、本地查重与无修正写盘在浏览器右侧侧栏中完成，完成后可直接关闭侧栏，浮窗自动同步。")
       );
       panel.append(well);
       return panel;
@@ -2470,7 +2478,7 @@
       const card = fpEl("aside", "fp-card");
       card.setAttribute("aria-label", "wnACG 更新助手浮窗");
 
-      // Header（整条可拖拽 + 右上角 [Check]、[打开本地小弹窗] 与 [最小化]）
+      // Header（整条可拖拽 + 右上角 [Check]、[打开侧栏] 与 [最小化]）
       const header = fpEl("header", "fp-header");
       const brand = fpEl("div", "fp-brand");
       const grip = fpEl("span", "fp-grip");
@@ -2487,7 +2495,7 @@
       );
       const syncTime = fpFormatTime(dirSummary?.updatedAt || appState.lastScanAt);
       const subText = isBusy
-        ? (dirSummary.progress?.label || dirSummary.busyText || "弹窗任务进行中")
+        ? (dirSummary.progress?.label || dirSummary.busyText || "侧栏任务进行中")
         : syncTime
           ? `${syncTime} 已同步 · 拖拽移动`
           : "实时同步 · 拖拽移动";
@@ -2496,7 +2504,7 @@
       brand.append(grip, logo, copy);
 
       const headerActions = fpEl("div", "fp-header-actions");
-      // 顶部常驻 Check 按钮：复用单实例临时小弹窗 intent=scan 链路，阻断事件冒泡以免误触发标题栏拖拽。
+      // 顶部常驻 Check 按钮：仅响应真实用户点击（event.isTrusted）以保留 Chrome Side Panel 手势上下文，并阻断冒泡以免误触发拖拽。
       const checkBtn = fpEl("button", `fp-header-check${isBusy ? " is-busy" : ""}`);
       checkBtn.type = "button";
       checkBtn.disabled = isBusy;
@@ -2509,17 +2517,22 @@
       });
       checkBtn.addEventListener("click", (event) => {
         event.stopPropagation();
-        if (isBusy) return;
-        void fpOpenPopup("scan");
+        if (!event.isTrusted || isBusy) return;
+        void fpOpenSidePanel("scan");
       });
 
-      const popBtn = fpEl("button", "fp-icon-btn is-accent");
-      popBtn.type = "button";
-      popBtn.title = "打开本地小弹窗";
-      popBtn.setAttribute("aria-label", "打开本地小弹窗");
-      popBtn.append(fpIcon("popup"));
-      popBtn.addEventListener("click", () => {
-        void fpOpenPopup("manage");
+      const sidePanelBtn = fpEl("button", "fp-icon-btn is-accent");
+      sidePanelBtn.type = "button";
+      sidePanelBtn.title = "打开侧栏";
+      sidePanelBtn.setAttribute("aria-label", "打开侧栏");
+      sidePanelBtn.append(fpIcon("sidepanel"));
+      sidePanelBtn.addEventListener("pointerdown", (event) => {
+        event.stopPropagation();
+      });
+      sidePanelBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!event.isTrusted) return;
+        void fpOpenSidePanel("manage");
       });
 
       const minBtn = fpEl("button", "fp-icon-btn");
@@ -2533,7 +2546,7 @@
         render();
       });
 
-      headerActions.append(checkBtn, popBtn, minBtn);
+      headerActions.append(checkBtn, sidePanelBtn, minBtn);
       header.append(brand, headerActions);
       bindDrag(header, card);
 

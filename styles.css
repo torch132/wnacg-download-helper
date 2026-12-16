@@ -723,8 +723,8 @@ body[data-busy] .command-band {
   transition: width 200ms ease;
 }
 
-/* ===== 3b. Temporary Popup Intent Banner ===== */
-.popup-intent-banner {
+/* ===== 3b. Floating-Card Side Panel Intent Banner ===== */
+.panel-intent-banner {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -736,19 +736,19 @@ body[data-busy] .command-band {
   line-height: 1.4;
 }
 
-.popup-intent-banner[data-tone="warning"] {
+.panel-intent-banner[data-tone="warning"] {
   background: var(--warning-soft);
   border-bottom-color: var(--warning-border);
   color: var(--warning);
 }
 
-.popup-intent-banner[data-tone="success"] {
+.panel-intent-banner[data-tone="success"] {
   background: var(--success-soft);
   border-bottom-color: var(--success-border);
   color: var(--success);
 }
 
-.popup-intent-dot {
+.panel-intent-dot {
   width: 6.5px;
   height: 6.5px;
   flex: 0 0 6.5px;
@@ -756,13 +756,13 @@ body[data-busy] .command-band {
   background: currentColor;
 }
 
-.popup-intent-text {
+.panel-intent-text {
   flex: 1 1 auto;
   min-width: 0;
   font-weight: 550;
 }
 
-.popup-close-btn {
+.panel-intent-dismiss {
   flex: 0 0 auto;
   height: 24px;
   padding: 0 8px;
@@ -772,7 +772,7 @@ body[data-busy] .command-band {
   font-size: 11px;
 }
 
-.popup-close-btn:hover:not(:disabled) {
+.panel-intent-dismiss:hover:not(:disabled) {
   background: var(--bg-surface);
   color: var(--text-primary);
 }
@@ -1928,7 +1928,7 @@ input[type="checkbox"]:disabled {
   }
 
   .command-band,
-  .popup-intent-banner {
+  .panel-intent-banner {
     padding-right: 20px;
     padding-left: 20px;
   }
@@ -2018,7 +2018,7 @@ input[type="checkbox"]:disabled {
   .directory-strip,
   .directory-drawer,
   .command-band,
-  .popup-intent-banner {
+  .panel-intent-banner {
     padding-right: 12px;
     padding-left: 12px;
   }

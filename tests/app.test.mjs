@@ -246,10 +246,11 @@ let instanceCounter = 0;
 
 async function createSidePanelEnv({
   initial = {},
+  initialSession = {},
   snapshot = null,
   mockFetch = null,
   library = null,
-  search = "",
+  activeTabUrl = `${SITE}/albums-index-cate-20.html`,
   tabsById = null
 } = {}) {
   let local = {
@@ -262,6 +263,7 @@ async function createSidePanelEnv({
     ...structuredClone(initial)
   };
   const extraStorage = {};
+  let sessionStorage = structuredClone(initialSession);
   let lockTail = Promise.resolve();
   const storageListeners = new Set();
   const runtimeListeners = new Set();
@@ -272,8 +274,14 @@ async function createSidePanelEnv({
   const dom = new MockElement("document");
   dom.body = new MockElement("body");
   const elementMap = new Map(
-    [...APP_HTML.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/gu)]
-      .map(([, tag, id]) => [id, new MockElement(tag)])
+    [...APP_HTML.matchAll(/<(\w+)\b([^>]*)\bid="([^"]+)"([^>]*)>/gu)]
+      .map(([, tag, before, id, after]) => {
+        const el = new MockElement(tag);
+        if (/\bhidden\b/u.test(`${before} ${after}`)) {
+          el.toggleAttribute("hidden", true);
+        }
+        return [id, el];
+      })
   );
   dom.getElementById = (id) => elementMap.get(id) || null;
   dom.querySelector = () => null;
@@ -294,7 +302,7 @@ async function createSidePanelEnv({
   };
 
   globalThis.DOMParser = SimpleDOMParser;
-  globalThis.location = { search };
+  globalThis.location = { search: "" };
 
   globalThis.setTimeout = (fn, delay, ...args) => {
     const timer = original.setTimeout(fn, delay, ...args);
@@ -374,6 +382,19 @@ async function createSidePanelEnv({
           if (Object.keys(changes).length > 0) emitStorageChange(changes);
         }
       },
+      session: {
+        async get(keys) {
+          if (typeof keys === "string") return { [keys]: structuredClone(sessionStorage[keys]) };
+          return structuredClone(sessionStorage);
+        },
+        async set(value) {
+          sessionStorage = { ...sessionStorage, ...structuredClone(value) };
+        },
+        async remove(keys) {
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const key of list) delete sessionStorage[key];
+        }
+      },
       onChanged: {
         addListener(fn) { storageListeners.add(fn); }
       }
@@ -384,7 +405,7 @@ async function createSidePanelEnv({
       }
     },
     tabs: {
-      async query() { return [{ id: 1, url: `${SITE}/albums-index-cate-20.html` }]; },
+      async query() { return [{ id: 1, url: activeTabUrl }]; },
       async get(tabId) {
         if (tabsById && tabsById.has(tabId)) return structuredClone(tabsById.get(tabId));
         throw new Error(`No tab with id ${tabId}`);
@@ -409,6 +430,7 @@ async function createSidePanelEnv({
     executedTabIds,
     saveRoot,
     state: () => structuredClone(local),
+    session: () => structuredClone(sessionStorage),
     storageKey: (key) => structuredClone(key === STORAGE_KEY ? local : extraStorage[key]),
     dispatchRuntimeMessage(message) {
       for (const listener of runtimeListeners) listener(message);
@@ -1081,7 +1103,7 @@ test("handleWatchSubmit 抓页中途报错时不污染内存 watches，无长度
   }
 });
 
-test("popup 模式优先读取 sourceTabId 快照、响应意图切换并实时同步 wnacgDirSummaryV1", async () => {
+test("Side Panel 冷启动消费 session intent、热态响应实时消息并同步 wnacgDirSummaryV1", async () => {
   const libFolder = makeMemoryFolder(new Map([["样本漫画 1話.zip", new Uint8Array(VALID_ZIP)]]));
   const libRoot = makeRootDir("漫画库", new Map([["样本漫画", libFolder]]));
   const tabsById = new Map([
@@ -1089,7 +1111,14 @@ test("popup 模式优先读取 sourceTabId 快照、响应意图切换并实时�
     [99, { id: 99, url: "https://example.com/other" }]
   ]);
   const env = await createSidePanelEnv({
-    search: "?mode=popup&intent=download&sourceTabId=42",
+    initialSession: {
+      wnacgSidePanelIntent: {
+        intent: "download",
+        prefix: "",
+        sourceTabId: 42,
+        createdAt: Date.now()
+      }
+    },
     tabsById,
     library: libRoot,
     snapshot: (tabId) => ({
@@ -1103,11 +1132,13 @@ test("popup 模式优先读取 sourceTabId 快照、响应意图切换并实时�
     }
   });
   try {
-    // 1. popup 模式标记、源标签页快照优先与意图横幅
-    assert.equal(env.body.dataset.surface, "popup");
-    assert.equal(env.executedTabIds[0], 42, "popup 模式应优先向合法 wnACG sourceTabId 执行快照");
-    assert.equal(env.id("popup-intent-banner").hidden, false);
-    assert.match(env.id("popup-intent-text").textContent, /已选中 1 个章节/);
+    // 1. 原生 Side Panel 优先使用当前窗口活动标签页，冷启动自动消费并移除 wnacgSidePanelIntent
+    assert.equal(env.body.dataset.surface, undefined);
+    assert.equal(env.executedTabIds[0], 1, "原生 Side Panel 应优先向 currentWindow 活动 wnACG 标签页执行快照");
+    assert.equal(env.session().wnacgSidePanelIntent, undefined, "冷启动读取意图后必须立即从 session 移除");
+    assert.equal(env.id("panel-intent-banner").hidden, false);
+    assert.match(env.id("panel-intent-text").textContent, /已选中 1 个章节/);
+    assert.match(env.id("panel-intent-text").textContent, /右侧侧栏/);
     assert.equal(env.id("download-selected-btn").classList.contains("is-intent-highlight"), true);
 
     // 2. 轻量目录摘要同步到 wnacgDirSummaryV1，且绝不污染 wnacgStateV1
@@ -1120,43 +1151,96 @@ test("popup 模式优先读取 sourceTabId 快照、响应意图切换并实时�
     assert.equal(summary.busy, false);
     assert.equal(env.state().wnacgDirSummaryV1, undefined);
 
-    // 3. 运行时接收 WNACG_POPUP_INTENT 切换为 add-watch 与 verify-dirs
+    // 3. 侧栏已打开时接收实时 WNACG_SIDE_PANEL_INTENT 切换为 add-watch 与 verify-dirs，并清理残留 session
+    await globalThis.chrome.storage.session.set({
+      wnacgSidePanelIntent: { intent: "add-watch", prefix: "秘密教学", sourceTabId: 42, createdAt: Date.now() }
+    });
     env.dispatchRuntimeMessage({
-      type: "WNACG_POPUP_INTENT",
+      type: "WNACG_SIDE_PANEL_INTENT",
       intent: "add-watch",
       prefix: "秘密教学",
-      sourceTabId: 42
+      sourceTabId: 42,
+      createdAt: Date.now()
     });
+    await env.flush();
+    assert.equal(env.session().wnacgSidePanelIntent, undefined, "实时消息消费后应同步清理 session 备份");
     assert.equal(env.body.dataset.activeView, "watches");
     assert.equal(env.id("watch-prefix-input").value, "秘密教学");
-    assert.match(env.id("popup-intent-text").textContent, /秘密教学/);
+    assert.match(env.id("panel-intent-text").textContent, /秘密教学/);
 
     env.dispatchRuntimeMessage({
-      type: "WNACG_POPUP_INTENT",
-      intent: "verify-dirs"
+      type: "WNACG_SIDE_PANEL_INTENT",
+      intent: "verify-dirs",
+      createdAt: Date.now()
     });
     assert.equal(env.body.dataset.dirOpen, "true");
     assert.equal(env.id("directory-drawer").hidden, false);
 
-    // 4. 在 popup 模式下完成下载后，横幅切换为完成可关提示且 summary.busy 恢复 false
+    // 4. 在意图引导下完成下载后，横幅转为成功可关提示且点击收起可隐藏
     await env.id("download-selected-btn").fire("click");
     await env.flush();
     assert.equal(env.state().updates[0].status, "downloaded");
     assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
-    assert.equal(env.id("popup-intent-banner").dataset.tone, "success");
-    assert.match(env.id("popup-intent-text").textContent, /直接关闭/);
+    assert.equal(env.id("panel-intent-banner").dataset.tone, "success");
+    assert.match(env.id("panel-intent-text").textContent, /关闭右侧侧栏/);
+
+    env.id("panel-intent-dismiss").fire("click");
+    assert.equal(env.id("panel-intent-banner").hidden, true);
   } finally {
     env.cleanup();
   }
 
-  // 非 wnACG 域名的 sourceTabId 应安全回退至 currentWindow 活动标签页
-  const fallbackEnv = await createSidePanelEnv({
-    search: "?mode=popup&intent=scan&sourceTabId=99",
+  // 5. 超过 30 秒的陈旧 session intent 在冷启动时应被清理并忽略
+  const staleEnv = await createSidePanelEnv({
+    initialSession: {
+      wnacgSidePanelIntent: {
+        intent: "scan",
+        prefix: "",
+        sourceTabId: 42,
+        createdAt: Date.now() - 60_000
+      }
+    },
     tabsById
   });
   try {
-    assert.equal(fallbackEnv.executedTabIds[0], 1, "非 wnACG 的 sourceTabId 必须安全回退至 activeTab");
+    assert.equal(staleEnv.session().wnacgSidePanelIntent, undefined, "过期意图应被清理");
+    assert.equal(staleEnv.id("panel-intent-banner").hidden, true, "过期意图不得弹出引导横幅");
+  } finally {
+    staleEnv.cleanup();
+  }
+
+  // 6. 当前活动标签非 wnACG 时，允许回退到 session intent 携带的合法 wnACG sourceTabId；非法域名则忽略
+  const fallbackEnv = await createSidePanelEnv({
+    activeTabUrl: "https://example.com/other",
+    initialSession: {
+      wnacgSidePanelIntent: {
+        intent: "scan",
+        sourceTabId: 42,
+        createdAt: Date.now()
+      }
+    },
+    tabsById
+  });
+  try {
+    assert.equal(fallbackEnv.executedTabIds[0], 42, "活动标签非 wnACG 时应安全回退至合法 wnACG sourceTabId");
   } finally {
     fallbackEnv.cleanup();
+  }
+
+  const unsafeFallbackEnv = await createSidePanelEnv({
+    activeTabUrl: "https://example.com/other",
+    initialSession: {
+      wnacgSidePanelIntent: {
+        intent: "scan",
+        sourceTabId: 99,
+        createdAt: Date.now()
+      }
+    },
+    tabsById
+  });
+  try {
+    assert.equal(unsafeFallbackEnv.executedTabIds[0], 1, "非 wnACG 的 sourceTabId 不得被回退执行");
+  } finally {
+    unsafeFallbackEnv.cleanup();
   }
 });

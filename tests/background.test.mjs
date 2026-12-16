@@ -36,7 +36,8 @@ function createEnvironment({
   redirectUrl,
   downloadError,
   collection,
-  libraryFiles = null
+  libraryFiles = null,
+  sidePanelOpenError = null
 } = {}) {
   let local = {
     wnacgStateV1: localState || {
@@ -55,15 +56,12 @@ function createEnvironment({
   let changedListener;
   let alarmListener;
   let determiningFilenameListener;
-  let windowRemovedListener;
   let downloadCalls = 0;
-  let nextWindowId = 300;
   const downloadStartTimes = [];
   const sentMessages = [];
   const runtimeMessages = [];
-  const windowsMap = new Map([[10, { id: 10, left: 100, top: 40, width: 1440, height: 900 }]]);
-  const windowCreateCalls = [];
-  const windowUpdateCalls = [];
+  const sidePanelOpenCalls = [];
+  const sidePanelEventLog = [];
   const downloads = new Map(initialDownloads);
   const downloadOptions = [];
   const fetchUrls = [];
@@ -132,11 +130,17 @@ function createEnvironment({
           return structuredClone(session);
         },
         set: async (value) => {
+          for (const key of Object.keys(value || {})) {
+            sidePanelEventLog.push(`session.set:${key}`);
+          }
           session = { ...session, ...structuredClone(value) };
         },
         remove: async (key) => {
           const keys = Array.isArray(key) ? key : [key];
-          for (const k of keys) delete session[k];
+          for (const k of keys) {
+            sidePanelEventLog.push(`session.remove:${k}`);
+            delete session[k];
+          }
         }
       }
     },
@@ -146,6 +150,7 @@ function createEnvironment({
         return `chrome-extension://${runtimeId}/${String(path).replace(/^\/+/, "")}`;
       },
       async sendMessage(message) {
+        sidePanelEventLog.push(`runtime.sendMessage:${message?.type || ""}`);
         runtimeMessages.push(structuredClone(message));
       },
       onMessage: {
@@ -154,34 +159,20 @@ function createEnvironment({
         }
       }
     },
-    windows: {
-      async get(windowId) {
-        if (!windowsMap.has(windowId)) throw new Error(`No window with id: ${windowId}`);
-        return structuredClone(windowsMap.get(windowId));
-      },
-      async create(options) {
-        windowCreateCalls.push(structuredClone(options));
-        const id = ++nextWindowId;
-        const win = { id, ...structuredClone(options) };
-        windowsMap.set(id, win);
-        return structuredClone(win);
-      },
-      async update(windowId, info) {
-        if (!windowsMap.has(windowId)) throw new Error(`No window with id: ${windowId}`);
-        windowUpdateCalls.push({ windowId, info: structuredClone(info) });
-        const win = { ...windowsMap.get(windowId), ...structuredClone(info) };
-        windowsMap.set(windowId, win);
-        return structuredClone(win);
-      },
-      onRemoved: {
-        addListener(listener) {
-          windowRemovedListener = listener;
-        }
-      }
-    },
     sidePanel: {
       async setPanelBehavior(options) {
         sidePanelCalls.push(structuredClone(options));
+      },
+      open(options) {
+        sidePanelEventLog.push("sidePanel.open:sync");
+        sidePanelOpenCalls.push(structuredClone(options));
+        if (sidePanelOpenError) {
+          const err = typeof sidePanelOpenError === "function"
+            ? sidePanelOpenError(options)
+            : sidePanelOpenError;
+          return Promise.reject(err);
+        }
+        return Promise.resolve();
       }
     },
     alarms: {
@@ -285,9 +276,8 @@ function createEnvironment({
     fetchUrls,
     sentMessages,
     runtimeMessages,
-    windowsMap,
-    windowCreateCalls,
-    windowUpdateCalls,
+    sidePanelOpenCalls,
+    sidePanelEventLog,
     sidePanelCalls,
     alarms,
     removedFiles,
@@ -338,19 +328,19 @@ function createEnvironment({
     fireAlarm(name) {
       alarmListener({ name });
     },
-    async openPopup(payload = {}, sender = { tab: { id: 42, windowId: 10, url: "https://www.wnacg.com/albums-index-cate-20.html" } }) {
+    async openSidePanel(
+      payload = {},
+      sender = { tab: { id: 42, windowId: 10, url: "https://www.wnacg.com/albums-index-cate-20.html" } }
+    ) {
       return new Promise((resolve) => {
         const keepAlive = messageListener(
-          { type: "WNACG_OPEN_POPUP", ...payload },
+          { type: "WNACG_OPEN_SIDE_PANEL", ...payload },
           sender,
           resolve
         );
+        sidePanelEventLog.push("onMessage:return");
         assert.equal(keepAlive, true);
       });
-    },
-    closeWindow(windowId) {
-      windowsMap.delete(windowId);
-      windowRemovedListener?.(windowId);
     }
   };
 }
@@ -1599,73 +1589,79 @@ test("合集恢复遇到缺少 downloadId 的 downloading 记录时暂停队列�
   assert.equal(env.downloadCalls, 1, "再次点击应立即从未完成话数续传");
 });
 
-test("WNACG_OPEN_POPUP 严格校验来源、单实例复用聚焦并在关闭后允许重建", async () => {
+test("WNACG_OPEN_SIDE_PANEL 严格校验来源、在任何 await 前同步调用 sidePanel.open 并处理错误降级", async () => {
   const env = createEnvironment();
-  await importBackground("open-popup-single-instance");
+  await importBackground("open-side-panel-sync");
 
-  // 1. 拒绝非 wnACG 来源与详情页
-  const rejectedForeign = await env.openPopup(
+  // 1. 拒绝非 wnACG 来源、详情页以及缺少 windowId/tabId 的发送方
+  const rejectedForeign = await env.openSidePanel(
     { intent: "download" },
     { tab: { id: 9, windowId: 10, url: "https://evil.example/albums-index.html" } }
   );
   assert.equal(rejectedForeign.ok, false);
-  assert.equal(env.windowCreateCalls.length, 0);
+  assert.equal(env.sidePanelOpenCalls.length, 0);
 
-  const rejectedDetail = await env.openPopup(
+  const rejectedDetail = await env.openSidePanel(
     { intent: "download" },
     { tab: { id: 9, windowId: 10, url: "https://www.wnacg.com/photos-index-aid-12345.html" } }
   );
   assert.equal(rejectedDetail.ok, false);
-  assert.equal(env.windowCreateCalls.length, 0);
+  assert.equal(env.sidePanelOpenCalls.length, 0);
 
-  // 2. 首次合法调用创建单实例 popup 窗口，携带 sourceTabId 与 intent，并停靠父窗右侧内边缘
-  const first = await env.openPopup(
+  const rejectedNoTarget = await env.openSidePanel(
     { intent: "download" },
+    { url: "https://www.wnacg.com/albums-index-cate-20.html" }
+  );
+  assert.equal(rejectedNoTarget.ok, false);
+  assert.equal(env.sidePanelOpenCalls.length, 0);
+
+  // 2. 合法请求必须在 onMessage 同步返回前、且在 session.set 与 runtime.sendMessage 之前同步调用 sidePanel.open({ windowId })
+  env.sidePanelEventLog.length = 0;
+  const opened = await env.openSidePanel(
+    { intent: "add-watch", prefix: "秘密教学" },
     { tab: { id: 42, windowId: 10, url: "https://www.wnacg.com/albums-index-cate-20.html" } }
   );
-  assert.equal(first.ok, true);
-  assert.equal(first.reused, false);
-  assert.equal(env.windowCreateCalls.length, 1);
-  const createdOpts = env.windowCreateCalls[0];
-  assert.equal(createdOpts.type, "popup");
-  assert.equal(createdOpts.width, 416);
-  assert.equal(createdOpts.height, 740);
-  assert.ok(createdOpts.left > 100 && createdOpts.left < 100 + 1440, "弹窗应停靠在父窗口安全区域内");
-  const createdUrl = new URL(createdOpts.url);
-  assert.equal(createdUrl.searchParams.get("mode"), "popup");
-  assert.equal(createdUrl.searchParams.get("intent"), "download");
-  assert.equal(createdUrl.searchParams.get("sourceTabId"), "42");
-  assert.equal(env.session.wnacgPopupWindowId, first.windowId);
+  assert.equal(opened.ok, true);
+  assert.equal(opened.windowId, 10);
+  assert.deepEqual(env.sidePanelOpenCalls, [{ windowId: 10 }]);
 
-  // 3. 二次调用不重复建窗，而是聚焦已有窗口并转发 WNACG_POPUP_INTENT
-  const second = await env.openPopup(
-    { intent: "add-watch", prefix: "秘密教学" },
-    { tab: { id: 45, windowId: 10, url: "https://www.wnacg.com/search/?q=test" } }
+  const openIdx = env.sidePanelEventLog.indexOf("sidePanel.open:sync");
+  const sessionIdx = env.sidePanelEventLog.indexOf("session.set:wnacgSidePanelIntent");
+  const msgIdx = env.sidePanelEventLog.indexOf("runtime.sendMessage:WNACG_SIDE_PANEL_INTENT");
+  const returnIdx = env.sidePanelEventLog.indexOf("onMessage:return");
+  assert.ok(openIdx !== -1 && sessionIdx !== -1 && msgIdx !== -1 && returnIdx !== -1);
+  assert.ok(openIdx < sessionIdx, "sidePanel.open 必须在 storage.session.set 之前同步调用");
+  assert.ok(openIdx < msgIdx, "sidePanel.open 必须在 runtime.sendMessage 之前同步调用");
+  assert.ok(openIdx < returnIdx, "sidePanel.open 必须在 onMessage 同步返回前完成发起，避免丢失用户手势");
+
+  assert.equal(env.session.wnacgSidePanelIntent.intent, "add-watch");
+  assert.equal(env.session.wnacgSidePanelIntent.prefix, "秘密教学");
+  assert.equal(env.session.wnacgSidePanelIntent.sourceTabId, 42);
+  assert.equal(typeof env.session.wnacgSidePanelIntent.createdAt, "number");
+  assert.equal(env.runtimeMessages.at(-1).type, "WNACG_SIDE_PANEL_INTENT");
+  assert.equal(env.runtimeMessages.at(-1).intent, "add-watch");
+  assert.equal(env.runtimeMessages.at(-1).prefix, "秘密教学");
+  assert.equal(env.runtimeMessages.at(-1).sourceTabId, 42);
+
+  // 3. 缺少 windowId 时降级为 { tabId }
+  const fallbackTab = await env.openSidePanel(
+    { intent: "scan" },
+    { tab: { id: 77, url: "https://www.wnacg.com/search/?q=test" } }
   );
-  assert.equal(second.ok, true);
-  assert.equal(second.reused, true);
-  assert.equal(second.windowId, first.windowId);
-  assert.equal(env.windowCreateCalls.length, 1, "已有小弹窗存活时绝不能重复创建");
-  assert.equal(env.windowUpdateCalls.at(-1).windowId, first.windowId);
-  assert.deepEqual(env.windowUpdateCalls.at(-1).info, { focused: true });
-  assert.deepEqual(env.runtimeMessages.at(-1), {
-    type: "WNACG_POPUP_INTENT",
-    intent: "add-watch",
-    sourceTabId: 45,
-    prefix: "秘密教学"
+  assert.equal(fallbackTab.ok, true);
+  assert.equal(fallbackTab.tabId, 77);
+  assert.deepEqual(env.sidePanelOpenCalls.at(-1), { tabId: 77 });
+
+  // 4. chrome.sidePanel.open 拒绝时返回 { ok: false, error } 并清理刚写入的 session intent
+  const failEnv = createEnvironment({
+    sidePanelOpenError: new Error("sidePanel.open() may only be called in response to a user gesture.")
   });
-
-  // 4. 窗口关闭后清理缓存，再次调用可新建小弹窗
-  env.closeWindow(first.windowId);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(env.session.wnacgPopupWindowId, undefined);
-
-  const third = await env.openPopup(
-    { intent: "verify-dirs" },
-    { tab: { id: 46, windowId: 10, url: "https://www.wnacg.com/" } }
+  await importBackground("open-side-panel-error");
+  const failed = await failEnv.openSidePanel(
+    { intent: "download" },
+    { tab: { id: 48, windowId: 10, url: "https://www.wnacg.com/" } }
   );
-  assert.equal(third.ok, true);
-  assert.equal(third.reused, false);
-  assert.notEqual(third.windowId, first.windowId);
-  assert.equal(env.windowCreateCalls.length, 2);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /user gesture/i);
+  assert.equal(failEnv.session.wnacgSidePanelIntent, undefined, "展开失败后应清理待消费的 session intent");
 });
