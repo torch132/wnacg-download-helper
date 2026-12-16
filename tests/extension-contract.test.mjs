@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.18");
+  assert.equal(manifest.version, "1.5.19");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -284,4 +284,36 @@ test("更新话数按漫画默认收起并惰性渲染，清理废弃模板与�
   assert.doesNotMatch(html, /id="watch-form-error"/, "不应再残留未使用的 #watch-form-error");
   assert.doesNotMatch(app, /function actionButton\(/, "不应再残留死代码 actionButton");
   assert.doesNotMatch(css, /\.toast\.is-(?:success|warning|error)/, "不应再残留无用 .toast.is-* 选择器");
+});
+
+test("下载主按钮已置顶至更新队列上方，且页面浮窗采用 Shadow DOM 与单实例小弹窗协同", async () => {
+  const [html, content, background, app] = await Promise.all([
+    read("app.html"),
+    read("content-script.js"),
+    read("background.js"),
+    read("app.js"),
+  ]);
+  const downloadBtnIndex = html.indexOf('id="download-selected-btn"');
+  const updatesListIndex = html.indexOf('id="updates-list"');
+  assert.ok(downloadBtnIndex !== -1 && updatesListIndex !== -1, "应同时存在下载按钮与更新列表");
+  assert.ok(downloadBtnIndex < updatesListIndex, "#download-selected-btn 必须位于 #updates-list 之前");
+  assert.match(html, /id="popup-intent-banner"/);
+  assert.doesNotMatch(html, /<footer class="updates-dock"/, "不应再残留底部 updates-dock");
+
+  assert.match(content, /attachShadow\(\{ mode: "open" \}\)/);
+  assert.match(content, /wnacg-helper-floating-root/);
+  assert.match(content, /WNACG_OPEN_POPUP/);
+  assert.match(content, /wnacg-state-write/);
+  assert.match(content, /wnacgFloatingUiV1/);
+  assert.match(content, /wnacgDirSummaryV1/);
+  assert.doesNotMatch(content, /innerHTML\s*=/);
+
+  assert.match(background, /WNACG_OPEN_POPUP/);
+  assert.match(background, /WNACG_POPUP_INTENT/);
+  assert.match(background, /wnacgPopupWindowId/);
+  assert.match(background, /chrome\.windows\?\.onRemoved/);
+
+  assert.match(app, /wnacgDirSummaryV1/);
+  assert.match(app, /WNACG_POPUP_INTENT/);
+  assert.match(app, /sourceTabId/);
 });

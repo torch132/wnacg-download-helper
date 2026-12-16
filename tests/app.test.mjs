@@ -1080,3 +1080,83 @@ test("handleWatchSubmit 抓页中途报错时不污染内存 watches，无长度
     envDl.cleanup();
   }
 });
+
+test("popup 模式优先读取 sourceTabId 快照、响应意图切换并实时同步 wnacgDirSummaryV1", async () => {
+  const libFolder = makeMemoryFolder(new Map([["样本漫画 1話.zip", new Uint8Array(VALID_ZIP)]]));
+  const libRoot = makeRootDir("漫画库", new Map([["样本漫画", libFolder]]));
+  const tabsById = new Map([
+    [42, { id: 42, url: `${SITE}/albums-index-cate-20.html` }],
+    [99, { id: 99, url: "https://example.com/other" }]
+  ]);
+  const env = await createSidePanelEnv({
+    search: "?mode=popup&intent=download&sourceTabId=42",
+    tabsById,
+    library: libRoot,
+    snapshot: (tabId) => ({
+      url: `${SITE}/albums-index-cate-20.html`,
+      title: `tab-${tabId}`,
+      albums: [{ aid: "901", title: "样本漫画 901話", url: `${SITE}/photos-index-aid-901.html`, isCollection: false }]
+    }),
+    initial: {
+      watches: [{ id: "w1", prefix: "样本漫画", enabled: true }],
+      updates: [makeChapter("901", { status: "pending", selected: true })]
+    }
+  });
+  try {
+    // 1. popup 模式标记、源标签页快照优先与意图横幅
+    assert.equal(env.body.dataset.surface, "popup");
+    assert.equal(env.executedTabIds[0], 42, "popup 模式应优先向合法 wnACG sourceTabId 执行快照");
+    assert.equal(env.id("popup-intent-banner").hidden, false);
+    assert.match(env.id("popup-intent-text").textContent, /已选中 1 个章节/);
+    assert.equal(env.id("download-selected-btn").classList.contains("is-intent-highlight"), true);
+
+    // 2. 轻量目录摘要同步到 wnacgDirSummaryV1，且绝不污染 wnacgStateV1
+    const summary = env.storageKey("wnacgDirSummaryV1");
+    assert.equal(summary.library.name, "漫画库");
+    assert.equal(summary.library.permission, "granted");
+    assert.equal(summary.library.archiveCount, 1);
+    assert.equal(summary.save.name, "保存目录");
+    assert.equal(summary.save.permission, "granted");
+    assert.equal(summary.busy, false);
+    assert.equal(env.state().wnacgDirSummaryV1, undefined);
+
+    // 3. 运行时接收 WNACG_POPUP_INTENT 切换为 add-watch 与 verify-dirs
+    env.dispatchRuntimeMessage({
+      type: "WNACG_POPUP_INTENT",
+      intent: "add-watch",
+      prefix: "秘密教学",
+      sourceTabId: 42
+    });
+    assert.equal(env.body.dataset.activeView, "watches");
+    assert.equal(env.id("watch-prefix-input").value, "秘密教学");
+    assert.match(env.id("popup-intent-text").textContent, /秘密教学/);
+
+    env.dispatchRuntimeMessage({
+      type: "WNACG_POPUP_INTENT",
+      intent: "verify-dirs"
+    });
+    assert.equal(env.body.dataset.dirOpen, "true");
+    assert.equal(env.id("directory-drawer").hidden, false);
+
+    // 4. 在 popup 模式下完成下载后，横幅切换为完成可关提示且 summary.busy 恢复 false
+    await env.id("download-selected-btn").fire("click");
+    await env.flush();
+    assert.equal(env.state().updates[0].status, "downloaded");
+    assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
+    assert.equal(env.id("popup-intent-banner").dataset.tone, "success");
+    assert.match(env.id("popup-intent-text").textContent, /直接关闭/);
+  } finally {
+    env.cleanup();
+  }
+
+  // 非 wnACG 域名的 sourceTabId 应安全回退至 currentWindow 活动标签页
+  const fallbackEnv = await createSidePanelEnv({
+    search: "?mode=popup&intent=scan&sourceTabId=99",
+    tabsById
+  });
+  try {
+    assert.equal(fallbackEnv.executedTabIds[0], 1, "非 wnACG 的 sourceTabId 必须安全回退至 activeTab");
+  } finally {
+    fallbackEnv.cleanup();
+  }
+});

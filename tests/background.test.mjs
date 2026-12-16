@@ -55,9 +55,15 @@ function createEnvironment({
   let changedListener;
   let alarmListener;
   let determiningFilenameListener;
+  let windowRemovedListener;
   let downloadCalls = 0;
+  let nextWindowId = 300;
   const downloadStartTimes = [];
   const sentMessages = [];
+  const runtimeMessages = [];
+  const windowsMap = new Map([[10, { id: 10, left: 100, top: 40, width: 1440, height: 900 }]]);
+  const windowCreateCalls = [];
+  const windowUpdateCalls = [];
   const downloads = new Map(initialDownloads);
   const downloadOptions = [];
   const fetchUrls = [];
@@ -127,14 +133,49 @@ function createEnvironment({
         },
         set: async (value) => {
           session = { ...session, ...structuredClone(value) };
+        },
+        remove: async (key) => {
+          const keys = Array.isArray(key) ? key : [key];
+          for (const k of keys) delete session[k];
         }
       }
     },
     runtime: {
       id: runtimeId,
+      getURL(path = "") {
+        return `chrome-extension://${runtimeId}/${String(path).replace(/^\/+/, "")}`;
+      },
+      async sendMessage(message) {
+        runtimeMessages.push(structuredClone(message));
+      },
       onMessage: {
         addListener(listener) {
           messageListener = listener;
+        }
+      }
+    },
+    windows: {
+      async get(windowId) {
+        if (!windowsMap.has(windowId)) throw new Error(`No window with id: ${windowId}`);
+        return structuredClone(windowsMap.get(windowId));
+      },
+      async create(options) {
+        windowCreateCalls.push(structuredClone(options));
+        const id = ++nextWindowId;
+        const win = { id, ...structuredClone(options) };
+        windowsMap.set(id, win);
+        return structuredClone(win);
+      },
+      async update(windowId, info) {
+        if (!windowsMap.has(windowId)) throw new Error(`No window with id: ${windowId}`);
+        windowUpdateCalls.push({ windowId, info: structuredClone(info) });
+        const win = { ...windowsMap.get(windowId), ...structuredClone(info) };
+        windowsMap.set(windowId, win);
+        return structuredClone(win);
+      },
+      onRemoved: {
+        addListener(listener) {
+          windowRemovedListener = listener;
         }
       }
     },
@@ -243,6 +284,10 @@ function createEnvironment({
     sessionReadKeys,
     fetchUrls,
     sentMessages,
+    runtimeMessages,
+    windowsMap,
+    windowCreateCalls,
+    windowUpdateCalls,
     sidePanelCalls,
     alarms,
     removedFiles,
@@ -292,6 +337,20 @@ function createEnvironment({
     },
     fireAlarm(name) {
       alarmListener({ name });
+    },
+    async openPopup(payload = {}, sender = { tab: { id: 42, windowId: 10, url: "https://www.wnacg.com/albums-index-cate-20.html" } }) {
+      return new Promise((resolve) => {
+        const keepAlive = messageListener(
+          { type: "WNACG_OPEN_POPUP", ...payload },
+          sender,
+          resolve
+        );
+        assert.equal(keepAlive, true);
+      });
+    },
+    closeWindow(windowId) {
+      windowsMap.delete(windowId);
+      windowRemovedListener?.(windowId);
     }
   };
 }
@@ -1538,4 +1597,75 @@ test("合集恢复遇到缺少 downloadId 的 downloading 记录时暂停队列�
   assert.equal(resumed.ok, true);
   assert.equal(resumed.state, "downloading");
   assert.equal(env.downloadCalls, 1, "再次点击应立即从未完成话数续传");
+});
+
+test("WNACG_OPEN_POPUP 严格校验来源、单实例复用聚焦并在关闭后允许重建", async () => {
+  const env = createEnvironment();
+  await importBackground("open-popup-single-instance");
+
+  // 1. 拒绝非 wnACG 来源与详情页
+  const rejectedForeign = await env.openPopup(
+    { intent: "download" },
+    { tab: { id: 9, windowId: 10, url: "https://evil.example/albums-index.html" } }
+  );
+  assert.equal(rejectedForeign.ok, false);
+  assert.equal(env.windowCreateCalls.length, 0);
+
+  const rejectedDetail = await env.openPopup(
+    { intent: "download" },
+    { tab: { id: 9, windowId: 10, url: "https://www.wnacg.com/photos-index-aid-12345.html" } }
+  );
+  assert.equal(rejectedDetail.ok, false);
+  assert.equal(env.windowCreateCalls.length, 0);
+
+  // 2. 首次合法调用创建单实例 popup 窗口，携带 sourceTabId 与 intent，并停靠父窗右侧内边缘
+  const first = await env.openPopup(
+    { intent: "download" },
+    { tab: { id: 42, windowId: 10, url: "https://www.wnacg.com/albums-index-cate-20.html" } }
+  );
+  assert.equal(first.ok, true);
+  assert.equal(first.reused, false);
+  assert.equal(env.windowCreateCalls.length, 1);
+  const createdOpts = env.windowCreateCalls[0];
+  assert.equal(createdOpts.type, "popup");
+  assert.equal(createdOpts.width, 416);
+  assert.equal(createdOpts.height, 740);
+  assert.ok(createdOpts.left > 100 && createdOpts.left < 100 + 1440, "弹窗应停靠在父窗口安全区域内");
+  const createdUrl = new URL(createdOpts.url);
+  assert.equal(createdUrl.searchParams.get("mode"), "popup");
+  assert.equal(createdUrl.searchParams.get("intent"), "download");
+  assert.equal(createdUrl.searchParams.get("sourceTabId"), "42");
+  assert.equal(env.session.wnacgPopupWindowId, first.windowId);
+
+  // 3. 二次调用不重复建窗，而是聚焦已有窗口并转发 WNACG_POPUP_INTENT
+  const second = await env.openPopup(
+    { intent: "add-watch", prefix: "秘密教学" },
+    { tab: { id: 45, windowId: 10, url: "https://www.wnacg.com/search/?q=test" } }
+  );
+  assert.equal(second.ok, true);
+  assert.equal(second.reused, true);
+  assert.equal(second.windowId, first.windowId);
+  assert.equal(env.windowCreateCalls.length, 1, "已有小弹窗存活时绝不能重复创建");
+  assert.equal(env.windowUpdateCalls.at(-1).windowId, first.windowId);
+  assert.deepEqual(env.windowUpdateCalls.at(-1).info, { focused: true });
+  assert.deepEqual(env.runtimeMessages.at(-1), {
+    type: "WNACG_POPUP_INTENT",
+    intent: "add-watch",
+    sourceTabId: 45,
+    prefix: "秘密教学"
+  });
+
+  // 4. 窗口关闭后清理缓存，再次调用可新建小弹窗
+  env.closeWindow(first.windowId);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(env.session.wnacgPopupWindowId, undefined);
+
+  const third = await env.openPopup(
+    { intent: "verify-dirs" },
+    { tab: { id: 46, windowId: 10, url: "https://www.wnacg.com/" } }
+  );
+  assert.equal(third.ok, true);
+  assert.equal(third.reused, false);
+  assert.notEqual(third.windowId, first.windowId);
+  assert.equal(env.windowCreateCalls.length, 2);
 });
