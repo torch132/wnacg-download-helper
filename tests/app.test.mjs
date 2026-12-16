@@ -244,7 +244,14 @@ function makeRootDir(name, folders = new Map()) {
 
 let instanceCounter = 0;
 
-async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = null, library = null } = {}) {
+async function createSidePanelEnv({
+  initial = {},
+  snapshot = null,
+  mockFetch = null,
+  library = null,
+  search = "",
+  tabsById = null
+} = {}) {
   let local = {
     version: 1,
     watches: [],
@@ -254,9 +261,12 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
     lastScanAt: null,
     ...structuredClone(initial)
   };
+  const extraStorage = {};
   let lockTail = Promise.resolve();
   const storageListeners = new Set();
+  const runtimeListeners = new Set();
   const visits = [];
+  const executedTabIds = [];
   const saveRoot = makeRootDir("保存目录");
 
   const dom = new MockElement("document");
@@ -274,6 +284,7 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
 
   const original = {
     document: globalThis.document,
+    location: globalThis.location,
     DOMParser: globalThis.DOMParser,
     chrome: globalThis.chrome,
     fetch: globalThis.fetch,
@@ -283,6 +294,7 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
   };
 
   globalThis.DOMParser = SimpleDOMParser;
+  globalThis.location = { search };
 
   globalThis.setTimeout = (fn, delay, ...args) => {
     const timer = original.setTimeout(fn, delay, ...args);
@@ -333,27 +345,57 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
       headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
     });
   };
-  const emitStorageChange = (oldValue, newValue) => {
+  const emitStorageChange = (changes) => {
     for (const listener of storageListeners) {
-      listener({ [STORAGE_KEY]: { oldValue: structuredClone(oldValue), newValue: structuredClone(newValue) } }, "local");
+      listener(structuredClone(changes), "local");
     }
   };
   globalThis.chrome = {
     storage: {
       local: {
-        async get() { return { [STORAGE_KEY]: structuredClone(local) }; },
+        async get(keys) {
+          const all = { [STORAGE_KEY]: structuredClone(local), ...structuredClone(extraStorage) };
+          if (typeof keys === "string") return { [keys]: all[keys] };
+          return all;
+        },
         async set(value) {
-          const prev = local;
-          local = structuredClone(value[STORAGE_KEY]);
-          emitStorageChange(prev, local);
+          const changes = {};
+          for (const [key, nextVal] of Object.entries(value || {})) {
+            if (key === STORAGE_KEY) {
+              const prev = local;
+              local = structuredClone(nextVal);
+              changes[key] = { oldValue: structuredClone(prev), newValue: structuredClone(local) };
+            } else {
+              const prev = extraStorage[key];
+              extraStorage[key] = structuredClone(nextVal);
+              changes[key] = { oldValue: structuredClone(prev), newValue: structuredClone(extraStorage[key]) };
+            }
+          }
+          if (Object.keys(changes).length > 0) emitStorageChange(changes);
         }
       },
       onChanged: {
         addListener(fn) { storageListeners.add(fn); }
       }
     },
-    tabs: { async query() { return [{ id: 1 }]; } },
-    scripting: { async executeScript() { return [{ result: snapshot }]; } }
+    runtime: {
+      onMessage: {
+        addListener(fn) { runtimeListeners.add(fn); }
+      }
+    },
+    tabs: {
+      async query() { return [{ id: 1, url: `${SITE}/albums-index-cate-20.html` }]; },
+      async get(tabId) {
+        if (tabsById && tabsById.has(tabId)) return structuredClone(tabsById.get(tabId));
+        throw new Error(`No tab with id ${tabId}`);
+      }
+    },
+    scripting: {
+      async executeScript(injection) {
+        executedTabIds.push(injection?.target?.tabId ?? null);
+        return [{ result: typeof snapshot === "function" ? snapshot(injection?.target?.tabId) : snapshot }];
+      }
+    }
   };
 
   const appUrl = `${new URL("../app.js", import.meta.url).href}?test=${++instanceCounter}`;
@@ -362,16 +404,22 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
 
   return {
     id: (name) => elementMap.get(name),
+    body: dom.body,
     visits,
+    executedTabIds,
     saveRoot,
     state: () => structuredClone(local),
+    storageKey: (key) => structuredClone(key === STORAGE_KEY ? local : extraStorage[key]),
+    dispatchRuntimeMessage(message) {
+      for (const listener of runtimeListeners) listener(message);
+    },
     async externalWrite(mutator) {
       await globalThis.navigator.locks.request("wnacg-state-write", async () => {
         const prev = structuredClone(local);
         const next = structuredClone(local);
         await mutator(next);
         local = next;
-        emitStorageChange(prev, next);
+        emitStorageChange({ [STORAGE_KEY]: { oldValue: prev, newValue: next } });
       });
     },
     async flush() {
@@ -382,6 +430,7 @@ async function createSidePanelEnv({ initial = {}, snapshot = null, mockFetch = n
     },
     cleanup() {
       globalThis.document = original.document;
+      globalThis.location = original.location;
       globalThis.DOMParser = original.DOMParser;
       globalThis.chrome = original.chrome;
       globalThis.fetch = original.fetch;

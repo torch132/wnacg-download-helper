@@ -47,12 +47,16 @@ const CATEGORY_URL = "https://www.wnacg.com/albums-index-cate-20.html";
 const MAX_SCAN_PAGES = 20;
 const MAX_TAG_SCAN_PAGES = 15;
 const REQUEST_TIMEOUT_MS = 20_000;
+const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
+const POPUP_INTENT_MESSAGE = "WNACG_POPUP_INTENT";
+const DIR_SUMMARY_THROTTLE_MS = 150;
 
 let state;
 let directoryHandle = null;
 let libraryHandle = null;
 let localArchiveIndex = null;
 let localArchiveCount = 0;
+let lastLibraryCheckedAt = null;
 let currentPageSnapshot = null;
 let editingWatchId = null;
 let busy = false;
@@ -65,6 +69,13 @@ let directoryDrawerUserToggled = false;
 let directoryStatusInitialized = false;
 let lastLibraryPermission = "missing";
 let lastDirectoryPermission = "missing";
+let lastBusyText = "";
+let lastProgressState = { current: 0, total: 0, label: "" };
+let dirSummaryTimer = null;
+let lastDirSummaryWrittenAt = 0;
+let popupContext = { isPopup: false, sourceTabId: null, intent: "", prefix: "" };
+let popupTaskCompleted = false;
+let highlightedIntentElements = [];
 let currentUpdateGroups = new Map();
 const expandedUpdateGroups = new Set();
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -121,7 +132,255 @@ function handleStorageChanged(changes, areaName) {
   }
 }
 
+function parsePopupContext(search = globalThis.location?.search || "") {
+  const params = new URLSearchParams(search);
+  const isPopup = params.get("mode") === "popup";
+  const rawTabId = Number(params.get("sourceTabId"));
+  const sourceTabId = Number.isInteger(rawTabId) && rawTabId > 0 ? rawTabId : null;
+  const intent = String(params.get("intent") || "").trim();
+  const prefix = String(params.get("prefix") || "").trim();
+  return { isPopup, sourceTabId, intent, prefix };
+}
+
+function buildDirSummary() {
+  return {
+    library: {
+      name: libraryHandle?.name || "",
+      permission: lastLibraryPermission,
+      archiveCount: localArchiveCount,
+      checkedAt: lastLibraryCheckedAt
+    },
+    save: {
+      name: directoryHandle?.name || "",
+      permission: lastDirectoryPermission
+    },
+    busy,
+    busyText: busy ? lastBusyText : "",
+    progress: busy ? { ...lastProgressState } : { current: 0, total: 0, label: "" },
+    updatedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * 将目录权限与任务进度作为轻量只读投影写入独立 Key，供页面浮窗实时展示，
+ * 绝不写入 wnacgStateV1 以免干扰核心业务状态与写锁竞争。
+ */
+function persistDirSummaryNow() {
+  if (dirSummaryTimer) {
+    clearTimeout(dirSummaryTimer);
+    dirSummaryTimer = null;
+  }
+  if (!globalThis.chrome?.storage?.local?.set) return;
+  lastDirSummaryWrittenAt = Date.now();
+  void chrome.storage.local.set({ [DIR_SUMMARY_KEY]: buildDirSummary() }).catch(() => {});
+}
+
+function scheduleDirSummarySync(immediate = true) {
+  if (!globalThis.chrome?.storage?.local?.set) return;
+  if (immediate) {
+    persistDirSummaryNow();
+    return;
+  }
+  const elapsed = Date.now() - lastDirSummaryWrittenAt;
+  if (elapsed >= DIR_SUMMARY_THROTTLE_MS) {
+    persistDirSummaryNow();
+    return;
+  }
+  if (dirSummaryTimer) return;
+  dirSummaryTimer = setTimeout(() => {
+    dirSummaryTimer = null;
+    persistDirSummaryNow();
+  }, DIR_SUMMARY_THROTTLE_MS - elapsed);
+}
+
+function clearIntentHighlights() {
+  for (const el of highlightedIntentElements) {
+    el?.classList?.remove("is-intent-highlight");
+  }
+  highlightedIntentElements = [];
+}
+
+function highlightIntentTargets(...targets) {
+  clearIntentHighlights();
+  for (const el of targets) {
+    if (!el?.classList) continue;
+    el.classList.add("is-intent-highlight");
+    highlightedIntentElements.push(el);
+  }
+}
+
+function setPopupBanner(message, tone = "info") {
+  const banner = elements["popup-intent-banner"];
+  if (!banner) return;
+  if (!popupContext.isPopup) {
+    banner.setAttribute("hidden", "");
+    return;
+  }
+  banner.removeAttribute("hidden");
+  banner.dataset.tone = tone;
+  if (elements["popup-intent-text"]) {
+    elements["popup-intent-text"].textContent = message;
+  }
+}
+
+/**
+ * 根据浮窗传入的 intent 执行视图定位、目录展开与按钮高亮引导。
+ * 严格遵守 Chrome User Activation 约束：不静默触发 showDirectoryPicker 或 requestPermission，
+ * 避免无手势上下文下抛出 SecurityError。
+ */
+function applyPopupIntent(intent, { prefix = "" } = {}) {
+  if (!popupContext.isPopup) return;
+  const normalizedIntent = String(intent || "manage").trim();
+  popupContext.intent = normalizedIntent;
+  if (prefix) popupContext.prefix = prefix;
+  clearIntentHighlights();
+
+  const libraryGranted = lastLibraryPermission === "granted";
+  const saveGranted = lastDirectoryPermission === "granted";
+
+  if (normalizedIntent === "verify-dirs") {
+    directoryDrawerUserToggled = true;
+    setDirectoryDrawerOpen(true);
+    const targets = [elements["directory-drawer"]];
+    if (!libraryGranted) targets.push(elements["choose-library-btn"]);
+    if (!saveGranted) targets.push(elements["choose-directory-btn"]);
+    highlightIntentTargets(...targets);
+    setPopupBanner(
+      libraryGranted && saveGranted
+        ? "本地漫画库与保存目录均已授权就绪，核验完成后可直接关闭此窗口。"
+        : "请在此确认本地漫画库与保存目录授权，同步后可直接关闭此窗口。",
+      libraryGranted && saveGranted ? "success" : "warning"
+    );
+    return;
+  }
+
+  if (normalizedIntent === "add-watch") {
+    setActiveView("watches");
+    const input = elements["watch-prefix-input"];
+    if (input && prefix) {
+      input.value = prefix;
+    }
+    if (!libraryGranted) {
+      directoryDrawerUserToggled = true;
+      setDirectoryDrawerOpen(true);
+      highlightIntentTargets(elements["choose-library-btn"], elements["watch-submit-btn"]);
+      setPopupBanner(
+        "添加关注需先授权本地漫画库查重，授权后点击「添加」即可，完成后可直接关闭此窗口。",
+        "warning"
+      );
+    } else {
+      highlightIntentTargets(elements["watch-form"], elements["watch-submit-btn"]);
+      (prefix ? elements["watch-submit-btn"] : input)?.focus?.();
+      setPopupBanner(
+        prefix
+          ? `已预填关注前缀「${prefix}」，点击「添加」执行本地查重并建立基线，完成后可关闭此窗口。`
+          : "请输入漫画名前缀并点击「添加」建立基线，完成后可直接关闭此窗口。",
+        "info"
+      );
+    }
+    return;
+  }
+
+  if (normalizedIntent === "download") {
+    setActiveView("updates");
+    const selected = actionableUpdates().filter((record) => record.selected);
+    const needsLibraryWrite = selected.some((record) => record.replacement?.source === "library");
+    if (selected.length === 0) {
+      setPopupBanner(
+        "当前没有已勾选的待下载章节，勾选后点击顶部「下载选中项」即可写入本地目录。",
+        "info"
+      );
+      return;
+    }
+    if (!saveGranted) {
+      directoryDrawerUserToggled = true;
+      setDirectoryDrawerOpen(true);
+      highlightIntentTargets(elements["choose-directory-btn"], elements["download-selected-btn"]);
+      setPopupBanner(
+        "请先授权保存目录，再点击顶部「下载选中项」写入本地，任务完成后可直接关闭此窗口。",
+        "warning"
+      );
+    } else {
+      highlightIntentTargets(elements["download-selected-btn"]);
+      elements["download-selected-btn"]?.focus?.();
+      setPopupBanner(
+        needsLibraryWrite
+          ? `已选中 ${selected.length} 个章节（含无修正替换），请点击顶部「下载选中项」确认写盘权限，完成后可关闭此窗口。`
+          : `已选中 ${selected.length} 个章节，点击顶部「下载选中项」开始写入 ${directoryHandle?.name || "本地目录"}，完成后可直接关闭此窗口。`,
+        "info"
+      );
+    }
+    return;
+  }
+
+  if (normalizedIntent === "retry") {
+    setActiveView("updates");
+    const failedCount = visibleUpdates().filter((record) => record.status === UPDATE_STATUS.FAILED).length;
+    if (failedCount === 0) {
+      setPopupBanner("当前没有失败任务，所有状态已同步，可直接关闭此窗口。", "success");
+      return;
+    }
+    if (!saveGranted) {
+      directoryDrawerUserToggled = true;
+      setDirectoryDrawerOpen(true);
+      highlightIntentTargets(elements["choose-directory-btn"], elements["retry-failed-btn"]);
+      setPopupBanner(
+        `发现 ${failedCount} 个失败章节，请先授权保存目录后点击「重试」，完成后可直接关闭此窗口。`,
+        "warning"
+      );
+    } else {
+      highlightIntentTargets(elements["retry-failed-btn"]);
+      elements["retry-failed-btn"]?.focus?.();
+      setPopupBanner(
+        `发现 ${failedCount} 个失败章节，点击顶部「重试 ${failedCount}」重新下载，完成后可直接关闭此窗口。`,
+        "warning"
+      );
+    }
+    return;
+  }
+
+  if (normalizedIntent === "scan") {
+    if (!libraryGranted) {
+      directoryDrawerUserToggled = true;
+      setDirectoryDrawerOpen(true);
+      highlightIntentTargets(elements["choose-library-btn"], elements["scan-btn"]);
+      setPopupBanner(
+        "检查更新前请先授权本地漫画库，再点击右上角「检查更新」，完成后可直接关闭此窗口。",
+        "warning"
+      );
+    } else {
+      highlightIntentTargets(elements["scan-btn"]);
+      elements["scan-btn"]?.focus?.();
+      setPopupBanner(
+        "点击右上角「检查更新」核对本地漫画库并扫描最新章节，完成后可直接关闭此窗口。",
+        "info"
+      );
+    }
+    return;
+  }
+
+  setPopupBanner("已从 wnACG 浮窗呼出，操作实时同步，任务完成后可直接关闭此窗口。", "info");
+}
+
+function handleRuntimeMessage(message) {
+  if (message?.type !== POPUP_INTENT_MESSAGE) return;
+  if (!popupContext.isPopup) {
+    popupContext.isPopup = true;
+    document.body.dataset.surface = "popup";
+  }
+  const incomingTabId = Number(message.sourceTabId);
+  if (Number.isInteger(incomingTabId) && incomingTabId > 0) {
+    popupContext.sourceTabId = incomingTabId;
+    void refreshCurrentPageSnapshot();
+  }
+  applyPopupIntent(message.intent, { prefix: String(message.prefix || "").trim() });
+}
+
 async function init() {
+  popupContext = parsePopupContext();
+  if (popupContext.isPopup) {
+    document.body.dataset.surface = "popup";
+  }
   collectElements();
   bindEvents();
   state = await loadAppState();
@@ -173,21 +432,42 @@ async function init() {
     setActiveView("watches");
   }
   renderAll();
+  if (popupContext.isPopup) {
+    applyPopupIntent(popupContext.intent, { prefix: popupContext.prefix });
+  }
+  scheduleDirSummarySync(true);
   if (imported.length > 0) {
     showToast(`已从当前页面加入 ${imported.length} 个章节。`, "success");
   }
   if (libraryWarning) showToast(`本地漫画库检查失败：${libraryWarning}`, "error");
 }
 
+async function resolveSnapshotTabId() {
+  // 独立小弹窗的 currentWindow 是弹窗自身，优先使用触发浮窗透传的 wnACG 源标签页。
+  if (Number.isInteger(popupContext.sourceTabId) && globalThis.chrome?.tabs?.get) {
+    try {
+      const sourceTab = await chrome.tabs.get(popupContext.sourceTabId);
+      const url = new URL(sourceTab?.url || "");
+      if (url.protocol === "https:" && url.hostname === "www.wnacg.com") {
+        return sourceTab.id;
+      }
+    } catch {
+      // 源标签页已关闭或域名变化时安全回退当前窗口活动标签页。
+    }
+  }
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return activeTab?.id ?? null;
+}
+
 async function readCurrentPageSnapshot() {
   if (!globalThis.chrome?.tabs?.query || !globalThis.chrome?.scripting?.executeScript) {
     return null;
   }
-  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!activeTab?.id) return null;
+  const targetTabId = await resolveSnapshotTabId();
+  if (!targetTabId) return null;
 
   const [execution] = await chrome.scripting.executeScript({
-    target: { tabId: activeTab.id },
+    target: { tabId: targetTabId },
     func: () => {
       if (location.hostname !== "www.wnacg.com") return null;
       const detailAid = location.pathname.match(/^\/photos-index-aid-(\d+)\.html$/i)?.[1];
@@ -366,6 +646,10 @@ function collectElements() {
     "scan-progress-label",
     "scan-progress-value",
     "scan-progress-bar",
+    "popup-intent-banner",
+    "popup-intent-dot",
+    "popup-intent-text",
+    "popup-close-btn",
     "select-all-updates",
     "download-selected-btn",
     "download-selected-label",
@@ -432,7 +716,11 @@ function bindEvents() {
     setActiveView("watches");
     elements["watch-prefix-input"]?.focus();
   });
+  elements["popup-close-btn"]?.addEventListener("click", () => {
+    globalThis.window?.close?.();
+  });
   globalThis.chrome?.storage?.onChanged?.addListener(handleStorageChanged);
+  globalThis.chrome?.runtime?.onMessage?.addListener(handleRuntimeMessage);
 }
 
 function setActiveView(view) {
@@ -641,6 +929,7 @@ async function refreshDirectoryStatus() {
       : `保存目录：${statusElement.textContent}`;
   }
   syncDirectoryOverview();
+  scheduleDirSummarySync(true);
 }
 
 async function handleLibraryAction() {
@@ -718,6 +1007,7 @@ async function refreshLibraryStatus() {
     elements["library-pill-name"].textContent = name.textContent;
   }
   syncDirectoryOverview();
+  scheduleDirSummarySync(true);
 }
 
 function localArchiveFor(comicName, title, aid) {
@@ -771,6 +1061,7 @@ async function refreshLocalArchiveIndex(requestPermission = false, extraComicNam
   }
   localArchiveIndex = index;
   const checkedAt = new Date().toISOString();
+  lastLibraryCheckedAt = checkedAt;
   if (state.updates.length) {
     await commitState((latest) => {
       latest.updates = latest.updates.map((record) => {
@@ -1908,13 +2199,23 @@ function renderLastScan() {
 }
 
 function setBusy(value, message = "") {
+  const wasBusy = busy;
   busy = value;
+  lastBusyText = value ? message : "";
+  if (value) {
+    clearIntentHighlights();
+    popupTaskCompleted = true;
+    lastProgressState = { current: 0, total: 0, label: message || "进行中" };
+  } else {
+    lastProgressState = { current: 0, total: 0, label: "" };
+  }
   document.body.toggleAttribute("data-busy", value);
   if (elements["scan-btn-label"]) {
     elements["scan-btn-label"].textContent = value ? "执行中" : "检查更新";
   }
+  const surfaceSuffix = popupContext.isPopup ? "弹窗任务进行中" : "侧栏任务进行中";
   if (elements["scan-status"] && message) {
-    elements["scan-status"].textContent = `${message} · 侧栏任务进行中`;
+    elements["scan-status"].textContent = `${message} · ${surfaceSuffix}`;
   }
   if (value && message) {
     // 进入忙碌阶段时同步更新进度带标题，避免残留“尚未开始 / 0 / 20 页”。
@@ -1926,10 +2227,14 @@ function setBusy(value, message = "") {
   }
   const visible = visibleUpdates();
   renderActions(visible);
+  scheduleDirSummarySync(true);
   if (!value) {
     renderWatches();
     renderUpdates(visible);
     renderLastScan();
+    if (wasBusy && popupContext.isPopup && popupTaskCompleted) {
+      setPopupBanner("任务已完成并同步至页面浮窗，现在可以直接关闭此窗口。", "success");
+    }
     if (pendingExternalSync) {
       void syncPendingExternalState();
     }
@@ -1938,9 +2243,13 @@ function setBusy(value, message = "") {
 
 function setScanProgress(current, total, message) {
   setProgressVisual(current, total, message, `${current} / ${total} 页`);
+  lastBusyText = `${message} (${current}/${total})`;
+  lastProgressState = { current, total, label: `${message} · ${current}/${total} 页` };
+  const surfaceSuffix = popupContext.isPopup ? "弹窗任务进行中" : "侧栏任务进行中";
   if (elements["scan-status"]) {
-    elements["scan-status"].textContent = `${message} · ${current}/${total} · 侧栏任务进行中`;
+    elements["scan-status"].textContent = `${message} · ${current}/${total} · ${surfaceSuffix}`;
   }
+  scheduleDirSummarySync(true);
 }
 
 function setDownloadProgress(index, totalFiles, title, written, totalBytes) {
@@ -1949,17 +2258,26 @@ function setDownloadProgress(index, totalFiles, title, written, totalBytes) {
   const currentProgress = totalBytes > 0
     ? written
     : Math.min(index + (written > 0 ? 0.5 : 0), Math.max(0, totalFiles - 0.05));
+  const totalProgress = totalBytes > 0 ? totalBytes : Math.max(1, totalFiles);
   setProgressVisual(
     currentProgress,
-    totalBytes > 0 ? totalBytes : Math.max(1, totalFiles),
+    totalProgress,
     `下载 ${index + 1}/${totalFiles}`,
     progress === null ? formatBytes(written) : `${progress}%`
   );
+  const pctSuffix = progress === null ? (written ? ` · ${formatBytes(written)}` : "") : ` · ${progress}%`;
+  lastBusyText = `下载 ${index + 1}/${totalFiles}${pctSuffix}`;
+  lastProgressState = {
+    current: currentProgress,
+    total: totalProgress,
+    label: lastBusyText
+  };
+  const surfaceSuffix = popupContext.isPopup ? "弹窗任务进行中" : "侧栏任务进行中";
   if (elements["scan-status"]) {
-    elements["scan-status"].textContent = `下载 ${index + 1}/${totalFiles}：${title}${
-      progress === null ? (written ? ` · ${formatBytes(written)}` : "") : ` · ${progress}%`
-    } · 侧栏任务进行中`;
+    elements["scan-status"].textContent = `下载 ${index + 1}/${totalFiles}：${title}${pctSuffix} · ${surfaceSuffix}`;
   }
+  // 单文件刚开始写入时立即同步一次，后续高频字节进度节流同步，降低 storage.local 写入压力。
+  scheduleDirSummarySync(written === 0);
 }
 
 function showToast(message, level = "info") {

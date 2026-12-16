@@ -129,6 +129,12 @@
         </div>
       </section>
 
+      <div id="popup-intent-banner" class="popup-intent-banner" role="status" aria-live="polite" hidden>
+        <span id="popup-intent-dot" class="popup-intent-dot" aria-hidden="true"></span>
+        <span id="popup-intent-text" class="popup-intent-text">已从 wnACG 浮窗呼出，操作实时同步，任务完成后可直接关闭此窗口。</span>
+        <button id="popup-close-btn" class="button button-ghost button-compact popup-close-btn" type="button">关闭</button>
+      </div>
+
       <div class="view-tabs-wrap">
         <nav class="view-tabs" role="tablist" aria-label="侧栏视图">
           <button
@@ -226,25 +232,44 @@
               <span class="section-hint">按漫画分组 · 默认折叠</span>
             </div>
 
-            <div class="batch-toolbar" aria-label="批量操作">
-              <div class="batch-select-group">
-                <label class="checkbox-label" for="select-all-updates">
-                  <input id="select-all-updates" type="checkbox">
-                  <span>全选</span>
-                </label>
-                <span id="selection-count" class="selection-count">已选 0 项</span>
-              </div>
-              <div class="batch-actions">
-                <button id="retry-failed-btn" class="button button-ghost button-compact" type="button" disabled>
+            <div class="updates-dock updates-top-dock" aria-label="下载汇总与批量操作">
+              <div class="updates-dock-primary">
+                <div class="dock-summary" aria-label="更新统计">
+                  <span class="dock-summary-main">
+                    <b id="pending-count">0</b> 待处理 · <b id="failed-count">0</b> 失败
+                  </span>
+                  <span id="dock-save-target" class="dock-summary-sub">写入目录：未选择</span>
+                </div>
+                <button id="download-selected-btn" class="button button-accent dock-cta" type="button" disabled>
                   <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
-                    <polyline points="3 3 3 8 8 8"></polyline>
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="7 10 12 15 17 10"></polyline>
+                    <line x1="12" y1="15" x2="12" y2="3"></line>
                   </svg>
-                  <span id="retry-failed-label" class="button-label">重试失败</span>
+                  <span id="download-selected-label" class="button-label">下载选中项</span>
                 </button>
-                <button id="ignore-selected-btn" class="button button-ghost button-compact" type="button" disabled>
-                  <span class="button-label">忽略</span>
-                </button>
+              </div>
+
+              <div class="batch-toolbar updates-dock-batch" aria-label="批量操作">
+                <div class="batch-select-group">
+                  <label class="checkbox-label" for="select-all-updates">
+                    <input id="select-all-updates" type="checkbox">
+                    <span>全选</span>
+                  </label>
+                  <span id="selection-count" class="selection-count">已选 0 项</span>
+                </div>
+                <div class="batch-actions">
+                  <button id="retry-failed-btn" class="button button-ghost button-compact" type="button" disabled>
+                    <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                      <polyline points="3 3 3 8 8 8"></polyline>
+                    </svg>
+                    <span id="retry-failed-label" class="button-label">重试失败</span>
+                  </button>
+                  <button id="ignore-selected-btn" class="button button-ghost button-compact" type="button" disabled>
+                    <span class="button-label">忽略</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -265,23 +290,6 @@
                 <button id="updates-empty-cta" class="button button-secondary button-compact" type="button" hidden>前往添加关注</button>
               </div>
             </div>
-
-            <footer class="updates-dock" aria-label="下载汇总">
-              <div class="dock-summary" aria-label="更新统计">
-                <span class="dock-summary-main">
-                  <b id="pending-count">0</b> 待处理 · <b id="failed-count">0</b> 失败
-                </span>
-                <span id="dock-save-target" class="dock-summary-sub">写入目录：未选择</span>
-              </div>
-              <button id="download-selected-btn" class="button button-accent dock-cta" type="button" disabled>
-                <svg class="button-svg" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="7 10 12 15 17 10"></polyline>
-                  <line x1="12" y1="15" x2="12" y2="3"></line>
-                </svg>
-                <span id="download-selected-label" class="button-label">下载选中项</span>
-              </button>
-            </footer>
           </section>
         </div>
 

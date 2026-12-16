@@ -723,6 +723,65 @@ body[data-busy] .command-band {
   transition: width 200ms ease;
 }
 
+/* ===== 3b. Temporary Popup Intent Banner ===== */
+.popup-intent-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.popup-intent-banner[data-tone="warning"] {
+  background: var(--warning-soft);
+  border-bottom-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.popup-intent-banner[data-tone="success"] {
+  background: var(--success-soft);
+  border-bottom-color: var(--success-border);
+  color: var(--success);
+}
+
+.popup-intent-dot {
+  width: 6.5px;
+  height: 6.5px;
+  flex: 0 0 6.5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.popup-intent-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 550;
+}
+
+.popup-close-btn {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+  color: inherit;
+  font-size: 11px;
+}
+
+.popup-close-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.is-intent-highlight {
+  box-shadow: 0 0 0 2.5px var(--focus-ring) !important;
+  animation: wnacg-intent-ring 1.6s ease-in-out 2;
+}
+
 /* ===== 4. Narrow Segmented View Switcher ===== */
 .view-tabs-wrap {
   padding: 10px 14px 0;
@@ -814,7 +873,7 @@ body[data-busy] .command-band {
 
 .updates-section {
   flex: 1 1 auto;
-  padding-bottom: 0;
+  padding-bottom: 14px;
 }
 
 .watch-section {
@@ -1106,15 +1165,73 @@ input[type="text"]::placeholder {
 }
 
 /* ===== 7. Update Queue ===== */
+/* 顶部双层粘性操作栏：将高频下载主按钮提升至队列正上方，移除底栏遮挡 */
+.updates-dock {
+  position: sticky;
+  top: 56px;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.updates-dock-primary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+}
+
+.dock-summary {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dock-summary-main {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.dock-summary-main b {
+  font-weight: 700;
+}
+
+.dock-summary-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dock-cta {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .batch-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  padding: 6px 11px;
+  border-top: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-subtle) 42%, var(--bg-surface));
 }
 
 .batch-select-group {
@@ -1486,57 +1603,6 @@ input[type="checkbox"]:disabled {
   color: var(--danger);
 }
 
-/* Sticky Bottom Action Dock */
-.updates-dock {
-  position: sticky;
-  bottom: 0;
-  z-index: 8;
-  margin: auto -14px 0;
-  padding: 10px 14px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  background: var(--bg-surface);
-  border-top: 1px solid var(--border-subtle);
-  box-shadow: var(--dock-shadow);
-}
-
-.dock-summary {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.dock-summary-main {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.dock-summary-main b {
-  font-weight: 700;
-}
-
-.dock-summary-sub {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dock-cta {
-  height: 36px;
-  padding: 0 14px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  flex: 0 0 auto;
-}
-
 /* ===== 8. Empty State ===== */
 .empty-state {
   background: var(--bg-surface);
@@ -1713,7 +1779,7 @@ input[type="checkbox"]:disabled {
 .toast-region {
   position: fixed;
   right: 14px;
-  bottom: 64px;
+  bottom: 16px;
   left: 14px;
   z-index: 30;
   display: grid;
@@ -1861,8 +1927,10 @@ input[type="checkbox"]:disabled {
     gap: 10px;
   }
 
-  .command-band {
-    padding: 10px 20px;
+  .command-band,
+  .popup-intent-banner {
+    padding-right: 20px;
+    padding-left: 20px;
   }
 
   .view-tabs-wrap {
@@ -1915,15 +1983,15 @@ input[type="checkbox"]:disabled {
   }
 
   .batch-toolbar {
-    background: var(--bg-canvas);
+    background: color-mix(in srgb, var(--bg-canvas) 68%, var(--bg-surface));
   }
 
   .updates-dock {
-    position: static;
-    margin: 4px -14px -14px;
-    padding: 11px 14px;
-    border-radius: 0 0 var(--radius-md) var(--radius-md);
-    box-shadow: none;
+    position: sticky;
+    top: 62px;
+    margin: 0;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-xs);
   }
 
   .activity-section {
@@ -1949,7 +2017,8 @@ input[type="checkbox"]:disabled {
 
   .directory-strip,
   .directory-drawer,
-  .command-band {
+  .command-band,
+  .popup-intent-banner {
     padding-right: 12px;
     padding-left: 12px;
   }
@@ -1963,12 +2032,11 @@ input[type="checkbox"]:disabled {
   }
 
   .updates-section {
-    padding-bottom: 0;
+    padding-bottom: 12px;
   }
 
   .updates-dock {
-    margin: auto -12px 0;
-    padding: 10px 12px;
+    top: 52px;
   }
 
   .activity-section {
@@ -1985,8 +2053,29 @@ input[type="checkbox"]:disabled {
     padding: 0 9px;
   }
 
+  .updates-dock-primary {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .batch-toolbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
   .dock-cta {
-    padding: 0 12px;
+    height: 32px;
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+}
+
+@keyframes wnacg-intent-ring {
+  0%, 100% {
+    box-shadow: 0 0 0 2.5px var(--focus-ring);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--focus-ring) 45%, transparent);
   }
 }
 
