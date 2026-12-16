@@ -12,8 +12,21 @@ import { addActivity, loadAppState, updateAppState } from "./storage.js";
 const QUICK_DOWNLOAD = "WNACG_QUICK_DOWNLOAD";
 const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
 const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
+const OPEN_POPUP = "WNACG_OPEN_POPUP";
+const POPUP_INTENT = "WNACG_POPUP_INTENT";
 const ACTIVE_KEY = "wnacgQuickDownloads";
 const FILENAME_PATHS_KEY = "wnacgFilenamePaths";
+const POPUP_WINDOW_ID_KEY = "wnacgPopupWindowId";
+const ALLOWED_POPUP_INTENTS = new Set([
+  "download",
+  "retry",
+  "scan",
+  "verify-dirs",
+  "add-watch",
+  "manage"
+]);
+const POPUP_WIDTH = 416;
+const POPUP_HEIGHT = 740;
 const REQUEST_TIMEOUT_MS = 20_000;
 const FILENAME_SUGGEST_TIMEOUT_MS = 3_000;
 const COLLECTION_CHAPTER_INTERVAL_MS = 1_000;
@@ -34,6 +47,8 @@ let activeWriteQueue = Promise.resolve();
 let filenamePathsWriteQueue = Promise.resolve();
 let filenamePathsLoaded = false;
 let recoveryPromise = null;
+let popupWindowId = null;
+let popupOpenFlight = null;
 
 async function configureSidePanel() {
   if (!chrome.sidePanel?.setPanelBehavior) return;
@@ -1108,12 +1123,148 @@ async function quickDownloadStates(message, sender) {
   return { ok: true, states: result };
 }
 
+function validatePopupSource(sender) {
+  if (validateSource(sender)) return true;
+  // 也允许来自本扩展自身页面（例如侧栏或已开弹窗）的合法唤起请求。
+  const extensionOrigin = chrome.runtime?.getURL?.("");
+  if (extensionOrigin && typeof sender?.url === "string" && sender.url.startsWith(extensionOrigin)) {
+    return !chrome.runtime?.id || !sender.id || sender.id === chrome.runtime.id;
+  }
+  return false;
+}
+
+async function readStoredPopupWindowId() {
+  if (Number.isInteger(popupWindowId)) return popupWindowId;
+  try {
+    const stored = await chrome.storage.session.get(POPUP_WINDOW_ID_KEY);
+    const id = Number(stored?.[POPUP_WINDOW_ID_KEY]);
+    if (Number.isInteger(id) && id > 0) {
+      popupWindowId = id;
+      return id;
+    }
+  } catch {
+    // 忽略 session 读取异常，按新建弹窗处理。
+  }
+  return null;
+}
+
+async function persistPopupWindowId(windowId) {
+  popupWindowId = Number.isInteger(windowId) && windowId > 0 ? windowId : null;
+  try {
+    if (popupWindowId === null && typeof chrome.storage.session.remove === "function") {
+      await chrome.storage.session.remove(POPUP_WINDOW_ID_KEY);
+    } else {
+      await chrome.storage.session.set({ [POPUP_WINDOW_ID_KEY]: popupWindowId });
+    }
+  } catch {
+    // 忽略 session 写入异常，内存引用仍可维持当前 worker 生命周期内的单实例约束。
+  }
+}
+
+async function computePopupBounds(sender) {
+  const base = { width: POPUP_WIDTH, height: POPUP_HEIGHT };
+  const parentWindowId = sender?.tab?.windowId;
+  if (!Number.isInteger(parentWindowId) || !chrome.windows?.get) return base;
+  try {
+    const parent = await chrome.windows.get(parentWindowId);
+    if (
+      !Number.isFinite(parent?.left) ||
+      !Number.isFinite(parent?.top) ||
+      !Number.isFinite(parent?.width) ||
+      !Number.isFinite(parent?.height)
+    ) {
+      return base;
+    }
+    // 尽量停靠在触发浏览器窗口右侧内边缘，并对窄窗/负坐标做边界钳制防出界。
+    const height = Math.min(POPUP_HEIGHT, Math.max(520, Math.round(parent.height - 64)));
+    const minLeft = Math.round(parent.left + 12);
+    const maxLeft = Math.round(parent.left + Math.max(12, parent.width - POPUP_WIDTH - 12));
+    const idealLeft = Math.round(parent.left + parent.width - POPUP_WIDTH - 20);
+    const left = Math.max(0, Math.min(maxLeft, Math.max(minLeft, idealLeft)));
+    const top = Math.max(0, Math.round(parent.top + 68));
+    return { left, top, width: POPUP_WIDTH, height };
+  } catch {
+    return base;
+  }
+}
+
+function buildPopupUrl({ intent, sourceTabId, prefix }) {
+  const params = new URLSearchParams({ mode: "popup", intent });
+  if (Number.isInteger(sourceTabId) && sourceTabId > 0) {
+    params.set("sourceTabId", String(sourceTabId));
+  }
+  if (prefix) {
+    params.set("prefix", prefix);
+  }
+  return chrome.runtime.getURL(`app.html?${params.toString()}`);
+}
+
+async function openOrFocusPopup({ intent, sourceTabId, prefix }, sender) {
+  if (!chrome.windows?.create) {
+    throw new Error("当前浏览器环境不支持打开临时小弹窗。");
+  }
+  const existingId = await readStoredPopupWindowId();
+  if (existingId !== null && chrome.windows?.get && chrome.windows?.update) {
+    try {
+      const existingWindow = await chrome.windows.get(existingId);
+      if (existingWindow?.id) {
+        await chrome.windows.update(existingWindow.id, { focused: true });
+        // 复用已存活的临时小弹窗并转发最新意图与源标签页 ID，避免多开冲突。
+        await chrome.runtime.sendMessage({
+          type: POPUP_INTENT,
+          intent,
+          sourceTabId,
+          prefix
+        }).catch(() => {});
+        return { ok: true, windowId: existingWindow.id, reused: true };
+      }
+    } catch {
+      await persistPopupWindowId(null);
+    }
+  }
+
+  const bounds = await computePopupBounds(sender);
+  const url = buildPopupUrl({ intent, sourceTabId, prefix });
+  const created = await chrome.windows.create({
+    url,
+    type: "popup",
+    focused: true,
+    ...bounds
+  });
+  if (!Number.isInteger(created?.id)) {
+    throw new Error("未能创建临时小弹窗。");
+  }
+  await persistPopupWindowId(created.id);
+  return { ok: true, windowId: created.id, reused: false };
+}
+
+async function handleOpenPopup(message, sender) {
+  if (!validatePopupSource(sender)) {
+    throw new Error("拒绝来自非 wnACG 列表页的弹窗打开请求。");
+  }
+  const rawIntent = String(message?.intent || "manage").trim();
+  const intent = ALLOWED_POPUP_INTENTS.has(rawIntent) ? rawIntent : "manage";
+  const prefix = String(message?.prefix || "").trim().slice(0, 180);
+  const sourceTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+
+  // 串行化并发唤起请求，避免快速连点浮窗按钮同时创建两个临时小弹窗。
+  const run = (popupOpenFlight || Promise.resolve())
+    .catch(() => {})
+    .then(() => openOrFocusPopup({ intent, sourceTabId, prefix }, sender));
+  popupOpenFlight = run.finally(() => {
+    if (popupOpenFlight === run) popupOpenFlight = null;
+  });
+  return run;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handler = message?.type === QUICK_DOWNLOAD
     ? handleQuickDownload
     : message?.type === QUICK_DOWNLOAD_STATES
       ? quickDownloadStates
-      : null;
+      : message?.type === OPEN_POPUP
+        ? handleOpenPopup
+        : null;
   if (!handler) return false;
   handler(message, sender)
     .then(sendResponse)
@@ -1121,6 +1272,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, state: "error", message: readableDownloadException(error) })
     );
   return true;
+});
+
+chrome.windows?.onRemoved?.addListener((windowId) => {
+  if (popupWindowId === windowId) {
+    void persistPopupWindowId(null);
+    return;
+  }
+  // Service Worker 冷启动后内存可能为空，补查 session 中持久化的弹窗 ID 并清理。
+  void readStoredPopupWindowId().then((storedId) => {
+    if (storedId === windowId) {
+      return persistPopupWindowId(null);
+    }
+  });
 });
 
 function findDesiredRelativePath(item) {
