@@ -18,6 +18,7 @@ test("manifest 使用 Side Panel 常驻管理界面", async () => {
     "alarms",
     "offscreen",
   ]);
+  assert.deepEqual(manifest.optional_permissions, ["nativeMessaging"]);
   assert.deepEqual(manifest.host_permissions, [
     "https://www.wnacg.com/*",
     "https://*.wn01.download/*",

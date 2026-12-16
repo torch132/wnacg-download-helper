@@ -5,6 +5,7 @@
   "description": "手动检查 wnACG 漫画更新，通过浮窗或侧栏批量下载。",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "activeTab", "scripting", "downloads", "sidePanel", "alarms", "offscreen"],
+  "optional_permissions": ["nativeMessaging"],
   "host_permissions": [
     "https://www.wnacg.com/*",
     "https://*.wn01.download/*"

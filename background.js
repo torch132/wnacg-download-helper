@@ -2,6 +2,7 @@ import {
   WnacgParseError,
   deriveComicName,
   findLongestPrefixMatch,
+  hasZipLocalFileHeader,
   isAllowedDownloadUrl,
   isSameChapterAcrossCollections,
   isSameVersionEquivalentUpdate,
@@ -11,6 +12,7 @@ import {
   truncateUtf8
 } from "./core.js";
 import { findLocalArchive, findUncensoredReplacement } from "./file-system.js";
+import { openNativeSession, pingNativeHost, scanArchivesViaNative, streamZipToNative } from "./native-client.js";
 import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
 import { applyPreparedWatch, prepareWatch, readPageSnapshot, requireNewWatchPrefix, resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
@@ -23,6 +25,8 @@ const QUICK_DOWNLOAD = "WNACG_QUICK_DOWNLOAD";
 const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
 const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
 const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
+const NATIVE_STATUS = "WNACG_NATIVE_STATUS";
+const NATIVE_PROGRESS_THROTTLE_MS = 180;
 
 const ACTIVE_KEY = "wnacgQuickDownloads";
 const FILENAME_PATHS_KEY = "wnacgFilenamePaths";
@@ -111,6 +115,44 @@ function validateSource(sender, { allowDetail = false } = {}) {
   } catch {
     return false;
   }
+}
+
+function isOwnExtensionPage(sender) {
+  const expectedUrl = globalThis.chrome?.runtime?.getURL?.("app.html");
+  return Boolean(
+    expectedUrl &&
+    sender &&
+    !sender.tab &&
+    sender.id === chrome.runtime?.id &&
+    sender.url === expectedUrl
+  );
+}
+
+function validateTrustedUiSource(sender, opts) {
+  return validateSource(sender, opts) || isOwnExtensionPage(sender);
+}
+
+async function syncNativeStatus({ persistAlways = false, patch = null } = {}) {
+  const status = await pingNativeHost();
+  const payload = { ...status, ...(patch || {}), updatedAt: new Date().toISOString() };
+  if (persistAlways || status.permitted) {
+    await updateDirSummary((summary) => ({
+      native: {
+        archiveCount: summary.native?.archiveCount ?? 0,
+        checkedAt: summary.native?.checkedAt ?? null,
+        ...payload
+      }
+    })).catch(() => {});
+  }
+  return status;
+}
+
+async function handleNativeStatus(_message, sender) {
+  if (!validateTrustedUiSource(sender, { allowDetail: true })) {
+    throw new Error("拒绝来自不受信任页面的本地助手状态查询。");
+  }
+  const status = await syncNativeStatus({ persistAlways: true });
+  return { ok: true, ...status };
 }
 
 function validateRequest(message, sender) {
@@ -1155,7 +1197,7 @@ async function parseScanAlbums(html, { baseUrl }) {
 }
 
 async function getSessionScanStatus(_message, sender) {
-  if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的状态请求。");
+  if (!validateTrustedUiSource(sender, { allowDetail: true })) throw new Error("拒绝来自非 wnACG 列表页的状态请求。");
   // 状态查询只观察扫描锁，避免与真实 Check 争抢。摘要锁防止覆盖刚发布的进度。
   await updateDirSummary(async (summary) => {
     if ((!summary.backgroundScan?.busy && !summary.panelScan) || await isScanLocked()) return null;
@@ -1164,42 +1206,85 @@ async function getSessionScanStatus(_message, sender) {
       panelScan: false,
       ...(interruptedPanel ? { panelBusy: false, panelBusyText: "", panelProgress: EMPTY_PROGRESS } : {}),
       backgroundScan: { busy: false, error: summary.backgroundScan?.kind === "download"
-        ? "上次浮窗下载已中断，请核对 Chrome 下载记录后重试。" : "上次检查已中断，请重新检查。" },
+        ? "上次浮窗下载已中断，请核对目标目录或下载记录后重试。" : "上次检查已中断，请重新检查。" },
       busy: !interruptedPanel && Boolean(summary.panelBusy),
       busyText: interruptedPanel ? "" : summary.panelBusyText || "",
       progress: interruptedPanel ? EMPTY_PROGRESS : summary.panelProgress || EMPTY_PROGRESS
     };
   });
-  const { snapshot, directoryRevision } = await readSessionArchive();
+  const [{ snapshot, directoryRevision }, native] = await Promise.all([
+    readSessionArchive(),
+    syncNativeStatus()
+  ]);
   const ready = Boolean(restoreArchiveIndex(snapshot, directoryRevision));
   return {
     ok: true,
     sessionIndexReady: ready,
     sessionIndexBuiltAt: ready ? snapshot.builtAt : null,
     sessionCoveredPrefixes: ready ? snapshot.coveredPrefixes : [],
-    sessionArchiveCount: ready ? snapshot.archiveCount : 0
+    sessionArchiveCount: ready ? snapshot.archiveCount : 0,
+    native
   };
 }
 
 async function handleBackgroundScan(_message, sender) {
-  if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的检查请求。");
+  if (!validateTrustedUiSource(sender, { allowDetail: true })) throw new Error("拒绝来自非 wnACG 列表页的检查请求。");
   return withScanLock(async () => {
-    const [state, { snapshot, directoryRevision }] = await Promise.all([loadAppState(), readSessionArchive()]);
+    const [state, { snapshot, directoryRevision }, native] = await Promise.all([
+      loadAppState(), readSessionArchive(), syncNativeStatus()
+    ]);
     const watches = state.watches.filter((watch) => watch.enabled);
     if (!watches.length) return { ok: false, state: "no_enabled_watches", message: "请先添加并启用至少一个关注项。" };
-    const archiveIndex = restoreArchiveIndex(snapshot, directoryRevision, watches);
-    if (!archiveIndex) return { ok: false, state: restoreArchiveIndex(snapshot, directoryRevision)
-      ? "session_index_uncovered" : "session_index_missing" };
+
+    // Native Host 已连接但卷未挂载时，明确报错提醒连接外置盘，绝不静默退回或误建目录。
+    if (native.connected && !native.mounted) {
+      const message = native.error || "外置盘未挂载，请先连接目标磁盘。";
+      await setBackgroundScan(false, { error: message });
+      return { ok: false, state: "native_unmounted", message };
+    }
+
+    const useNative = Boolean(native.connected && native.mounted);
+    const archiveIndex = useNative ? null : restoreArchiveIndex(snapshot, directoryRevision, watches);
+    if (!useNative && !archiveIndex) {
+      return { ok: false, state: restoreArchiveIndex(snapshot, directoryRevision)
+        ? "session_index_uncovered" : "session_index_missing" };
+    }
+
     let reason = "";
     try {
-      await setBackgroundScan(true, { progress: { ...EMPTY_PROGRESS, label: "正在后台检查更新…" } });
-      const result = await runUpdateScan({
-        watches, sourceTabId: sender.tab?.id, archiveIndex, parseAlbums: parseScanAlbums,
-        findRecordedDownload: (comicName, title, aid) => findSessionDownload(snapshot, comicName, title, aid),
-        report: (current, total, label) => setBackgroundScan(true, { progress: { current, total, label } }),
-        commit: (mutator) => withCurrentSessionArchive(snapshot, () => updateAppState(mutator))
+      await setBackgroundScan(true, {
+        progress: { ...EMPTY_PROGRESS, label: useNative ? "正在读取本地漫画库…" : "正在后台检查更新…" }
       });
-      return { ok: true, totalAdded: result.totalAdded, incomplete: result.incomplete, collectionErrors: result.collectionErrors };
+      const resolvedIndex = useNative
+        ? await scanArchivesViaNative(watches.map((watch) => watch.prefix))
+        : archiveIndex;
+      if (useNative) {
+        let archiveCount = 0;
+        for (const list of resolvedIndex.values()) archiveCount += list.length;
+        await updateDirSummary((summary) => ({
+          native: { ...(summary.native || native), archiveCount, checkedAt: new Date().toISOString() }
+        })).catch(() => {});
+      }
+      const result = await runUpdateScan({
+        watches,
+        sourceTabId: sender.tab?.id,
+        archiveIndex: resolvedIndex,
+        parseAlbums: parseScanAlbums,
+        findRecordedDownload: useNative
+          ? undefined
+          : (comicName, title, aid) => findSessionDownload(snapshot, comicName, title, aid),
+        report: (current, total, label) => setBackgroundScan(true, { progress: { current, total, label } }),
+        commit: useNative
+          ? (mutator) => updateAppState(mutator)
+          : (mutator) => withCurrentSessionArchive(snapshot, () => updateAppState(mutator))
+      });
+      return {
+        ok: true,
+        ...(useNative ? { backend: "native" } : {}),
+        totalAdded: result.totalAdded,
+        incomplete: result.incomplete,
+        collectionErrors: result.collectionErrors
+      };
     } catch (error) {
       reason = readableDownloadException(error);
       return { ok: false, state: "error", message: reason };
@@ -1215,7 +1300,7 @@ const isSameFloatingVersion = (first, second) => isSameVersionEquivalentUpdate(f
   parseUncensoredVersion(first.title, first.comicName).uncensored ===
   parseUncensoredVersion(second.title, second.comicName).uncensored;
 
-async function downloadFloatingZip(record, manifests) {
+async function resolveTrustedZipItem(record, manifests) {
   const aid = String(record.downloadAid || record.aid);
   const sourceAid = record.isCollection ? sourceAidFor(record) : aid;
   if (!/^\d{1,12}$/u.test(aid) || !/^\d{1,12}$/u.test(sourceAid)) throw new Error("漫画 aid 无效。");
@@ -1227,6 +1312,90 @@ async function downloadFloatingZip(record, manifests) {
   const manifest = await manifests.get(sourceAid);
   const item = manifest.items.find((entry) => entry.recordKey === recordKeyFor(record));
   if (!item || !isAllowedDownloadUrl(item.zipUrl)) throw new Error("未找到受信任的章节 ZIP 链接，请重新检查更新。");
+  const parsedUrl = new URL(item.zipUrl);
+  if (parsedUrl.username || parsedUrl.password || (parsedUrl.port && parsedUrl.port !== "443")) {
+    throw new Error("章节 ZIP 链接包含不受支持的端口或认证信息。");
+  }
+  return { aid, item };
+}
+
+/** 经由 Chrome Service Worker fetch（沿用浏览器/Surge 代理）将 ZIP 流式写入 Native Host。 */
+async function downloadZipViaNative(record, manifests, nativeSession, { replacement, onProgress } = {}) {
+  const { aid, item } = await resolveTrustedZipItem(record, manifests);
+  const response = await fetch(item.zipUrl, {
+    cache: "no-store",
+    credentials: "omit"
+  });
+  if (!response.ok) {
+    throw new Error(`ZIP 请求失败（HTTP ${response.status}）。`);
+  }
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (contentType && !/(zip|octet-stream)/.test(contentType)) {
+    throw new Error(`下载响应不是 ZIP 文件（${contentType}）。`);
+  }
+  if (!response.body) {
+    throw new Error("浏览器未提供可读取的下载数据流。");
+  }
+
+  const reader = response.body.getReader();
+  const initialChunks = [];
+  let initialBytes = 0;
+  try {
+    while (initialBytes < 4) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value?.byteLength) {
+        initialChunks.push(value);
+        initialBytes += value.byteLength;
+      }
+    }
+  } catch (error) {
+    reader.releaseLock();
+    throw error;
+  }
+
+  const header = new Uint8Array(Math.min(initialBytes, 4));
+  let offset = 0;
+  for (const chunk of initialChunks) {
+    const take = Math.min(chunk.byteLength, 4 - offset);
+    header.set(chunk.subarray(0, take), offset);
+    offset += take;
+    if (offset >= 4) break;
+  }
+  if (header.byteLength < 4 || !hasZipLocalFileHeader(header)) {
+    reader.releaseLock();
+    throw new Error("下载内容缺少有效 ZIP 文件头，已停止写入。");
+  }
+
+  const encoding = (response.headers.get("content-encoding") || "").trim().toLowerCase();
+  const rawLength = Number(response.headers.get("content-length"));
+  const expectedBytes = (!encoding || encoding === "identity") && Number.isSafeInteger(rawLength) && rawLength > 0
+    ? rawLength
+    : null;
+
+  const saved = await streamZipToNative({
+    comicName: record.comicName,
+    title: record.title,
+    aid,
+    expectedBytes,
+    replacement: replacement || null,
+    initialChunks
+  }, reader, onProgress, { session: nativeSession });
+
+  return {
+    downloadAid: aid,
+    comicName: record.comicName,
+    title: record.title,
+    savedFileName: saved.fileName,
+    savedRelativePath: saved.relativePath,
+    bytesWritten: saved.bytesWritten,
+    replacedFilePath: saved.replacedFilePath || null,
+    replacementCleanupError: saved.replacementCleanupError || null
+  };
+}
+
+async function downloadFloatingZip(record, manifests) {
+  const { aid, item } = await resolveTrustedZipItem(record, manifests);
 
   const { downloadId, relativePath } = await startNamedDownload({
     zipUrl: item.zipUrl, comicName: record.comicName, title: record.title, aid
@@ -1258,14 +1427,28 @@ async function downloadFloatingZip(record, manifests) {
 }
 
 async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
-  if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的下载请求。");
+  if (!validateTrustedUiSource(sender, { allowDetail: true })) throw new Error("拒绝来自非 wnACG 列表页的下载请求。");
   if (!["selected", "retry"].includes(mode) || !Array.isArray(recordKeys) ||
       !recordKeys.every((key) => typeof key === "string" && /^(?:album:\d+|bundle:\d+:\d+)$/u.test(key))) {
     throw new Error("请指定有效的章节键和下载模式。");
   }
   return withScanLock(async () => {
-    const summary = (await chrome.storage.local.get(DIR_SUMMARY_KEY))[DIR_SUMMARY_KEY];
+    const [storedSummary, native] = await Promise.all([
+      chrome.storage.local.get(DIR_SUMMARY_KEY),
+      syncNativeStatus()
+    ]);
+    const summary = storedSummary[DIR_SUMMARY_KEY];
     if (summary?.panelBusy && !summary.panelScan) return { ok: false, state: "scan_busy" };
+
+    // Native Host 已连接但卷未挂载或不可写时，明确报错，不静默降级写入 Chrome 默认下载目录。
+    if (native.connected && !native.mounted) {
+      return { ok: false, state: "native_unmounted", message: native.error || "外置盘未挂载，请先连接目标磁盘。" };
+    }
+    if (native.connected && !native.writable) {
+      return { ok: false, state: "native_not_writable", message: "本地助手目标目录不可写，请检查磁盘权限。" };
+    }
+    const useNative = Boolean(native.connected && native.mounted && native.writable);
+
     const { updates } = await loadAppState();
     const keys = [...new Set(recordKeys)];
     const anchors = [];
@@ -1274,10 +1457,19 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
       const anchor = updates.find((record) => recordKeyFor(record) === key && modeAllows(record));
       if (anchor && !anchors.some((record) => isSameFloatingVersion(record, anchor))) anchors.push(anchor);
     }
-    const result = { ok: true, succeeded: 0, failed: 0, skipped: keys.length - anchors.length, hasReplacementNotice: false };
+    const result = {
+      ok: true,
+      ...(useNative ? { backend: "native" } : {}),
+      succeeded: 0,
+      failed: 0,
+      skipped: keys.length - anchors.length,
+      hasReplacementNotice: false
+    };
     if (!anchors.length) return result;
 
     const manifests = new Map();
+    const nativeSession = useNative ? openNativeSession() : null;
+    const nativeScanCache = new Map();
     // 下载期间可能长时间没有事件，定期调用扩展 API 避免 Worker 因空闲退出。
     const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo().catch(() => {}), 20_000);
     try {
@@ -1291,41 +1483,100 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
           result.skipped += 1;
           continue;
         }
-        const replacement = group.some((record) => record.replacement || record.replaces);
+        const replacementFlag = group.some((record) => record.replacement || record.replaces);
+        const baseLabel = `正在下载 ${index + 1}/${anchors.length} · ${primary.title}`;
         await setBackgroundScan(true, { kind: "download", progress: {
-          current: index + 1, total: anchors.length, label: `正在下载 ${index + 1}/${anchors.length} · ${primary.title}`
+          current: index + 1, total: anchors.length, label: baseLabel
         } });
+
         let saved;
         try {
-          saved = await downloadFloatingZip(primary, manifests);
+          if (useNative) {
+            let nativeReplacement = null;
+            if (replacementFlag) {
+              if (!nativeScanCache.has(primary.comicName)) {
+                nativeScanCache.set(primary.comicName, await scanArchivesViaNative([primary.comicName], { session: nativeSession }));
+              }
+              const candidate = findUncensoredReplacement(nativeScanCache.get(primary.comicName), primary.comicName, primary.title);
+              if (candidate && Number.isSafeInteger(candidate.size) && Number.isFinite(candidate.lastModified)) {
+                nativeReplacement = {
+                  relativePath: candidate.relativePath,
+                  size: candidate.size,
+                  mtimeMs: candidate.lastModified
+                };
+              }
+            }
+            let lastReportedAt = 0;
+            saved = await downloadZipViaNative(primary, manifests, nativeSession, {
+              replacement: nativeReplacement,
+              onProgress: ({ written, total }) => {
+                const now = Date.now();
+                if (now - lastReportedAt < NATIVE_PROGRESS_THROTTLE_MS && (!total || written < total)) return;
+                lastReportedAt = now;
+                const pct = total ? ` (${Math.min(100, Math.round((written / total) * 100))}%)` : "";
+                void setBackgroundScan(true, {
+                  kind: "download",
+                  progress: { current: index + 1, total: anchors.length, label: `${baseLabel}${pct}` }
+                }).catch(() => {});
+              }
+            });
+            if (saved.replacedFilePath) nativeScanCache.delete(primary.comicName);
+          } else {
+            saved = await downloadFloatingZip(primary, manifests);
+          }
         } catch (error) {
           const reason = readableDownloadException(error);
           await updateAppState((state) => {
             state.updates = state.updates.map((record) => isSameFloatingVersion(record, primary) &&
               modeAllows(record) ? { ...record, status: "failed", failedAt: new Date().toISOString(), error: reason } : record);
-            addActivity(state, "error", `浮窗下载失败“${primary.title}”：${reason}`);
+            addActivity(state, "error", `${useNative ? "本地助手" : "浮窗"}下载失败“${primary.title}”：${reason}`);
           });
           result.failed += 1;
           continue;
         }
 
+        const cleanupError = useNative ? (saved.replacementCleanupError || null) : null;
+        const replacedPath = useNative ? (saved.replacedFilePath || null) : null;
         await updateAppState((state) => {
           const downloadedAt = new Date().toISOString();
           const { savedRelativePath, savedFileName } = saved;
           state.updates = state.updates.map((record) => isSameFloatingVersion(record, primary) &&
-            isActionableUpdate(record) ? { ...record, status: "downloaded", selected: false, error: null,
-              downloadedAt, downloadMethod: "floating-chrome", filePath: savedRelativePath, savedRelativePath, savedFileName } : record);
-          addActivity(state, replacement ? "warning" : "success",
-            `浮窗下载完成：${savedRelativePath}${replacement ? `。${FLOATING_REPLACEMENT_NOTICE}。` : ""}`);
+            isActionableUpdate(record) ? {
+              ...record,
+              status: "downloaded",
+              selected: false,
+              error: null,
+              downloadedAt,
+              downloadMethod: useNative ? "native-host" : "floating-chrome",
+              filePath: savedRelativePath,
+              savedRelativePath,
+              savedFileName,
+              ...(replacedPath ? { replacedFilePath: replacedPath, replacementCleanupError: null, replacement: null } : {}),
+              ...(cleanupError ? { replacementCleanupError: cleanupError } : {})
+            } : record);
+          if (useNative) {
+            const extra = replacedPath
+              ? `，已安全删除旧版 ${replacedPath}`
+              : cleanupError
+                ? `；但保留旧版：${cleanupError}`
+                : "";
+            addActivity(state, cleanupError ? "warning" : "success", `本地助手写入完成：${savedRelativePath}${extra}`);
+          } else {
+            addActivity(state, replacementFlag ? "warning" : "success",
+              `浮窗下载完成：${savedRelativePath}${replacementFlag ? `。${FLOATING_REPLACEMENT_NOTICE}。` : ""}`);
+          }
         });
-        await rememberSessionDownload(saved).catch(async (error) => {
-          await updateAppState((state) => addActivity(state, "warning", `会话下载索引写入失败：${readableDownloadException(error)}`));
-        });
+        if (!useNative) {
+          await rememberSessionDownload(saved).catch(async (error) => {
+            await updateAppState((state) => addActivity(state, "warning", `会话下载索引写入失败：${readableDownloadException(error)}`));
+          });
+        }
         result.succeeded += 1;
-        result.hasReplacementNotice ||= replacement;
+        result.hasReplacementNotice ||= useNative ? Boolean(cleanupError) : replacementFlag;
       }
       return result;
     } finally {
+      nativeSession?.close();
       clearInterval(keepAlive);
       await setBackgroundScan(false);
     }
@@ -1333,18 +1584,33 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
 }
 
 async function handleBackgroundAddWatch({ prefix: value }, sender) {
-  if (!validateSource(sender, { allowDetail: true })) throw new Error("拒绝来自非 wnACG 列表页或详情页的关注请求。");
+  if (!validateTrustedUiSource(sender, { allowDetail: true })) throw new Error("拒绝来自非 wnACG 列表页或详情页的关注请求。");
   const prefix = typeof value === "string" ? value.trim() : "";
   if (!prefix || prefix.length > 500) throw new Error("请输入有效的漫画标题前缀。");
   return withScanLock(async () => {
-    const { watches } = await loadAppState();
+    const [{ watches }, native] = await Promise.all([loadAppState(), syncNativeStatus()]);
     requireNewWatchPrefix(watches, prefix);
+    if (native.connected && !native.mounted) {
+      throw new Error(native.error || "外置盘未挂载，请先连接目标磁盘。");
+    }
+    const useNative = Boolean(native.connected && native.mounted);
     const report = (current, total, label) => setBackgroundScan(true, { kind: "watch", progress: { current, total, label } });
     try {
       await report(0, 0, "正在建立关注基线…");
       // 只读取发送消息的标签页，忽略消息中可伪造的 sourceTabId。
       const snapshot = await readPageSnapshot(sender.tab?.id).catch(() => null);
       const prepared = await prepareWatch({ prefix, snapshot, parseAlbums: parseScanAlbums, report });
+      if (useNative) {
+        const nativeIndex = await scanArchivesViaNative([prepared.watch.prefix]);
+        let totalAdded;
+        await updateAppState((latest) => {
+          totalAdded = applyPreparedWatch(latest, prepared, {
+            findLocalArchive: (...args) => findLocalArchive(nativeIndex, ...args),
+            findLocalReplacement: (...args) => findUncensoredReplacement(nativeIndex, ...args)
+          });
+        });
+        return { ok: true, backend: "native", totalAdded, sessionIndexNeedsRefresh: false };
+      }
       const { snapshot: archive, directoryRevision } = await readSessionArchive();
       const index = restoreArchiveIndex(archive, directoryRevision, [prepared.watch]);
       const lookups = {
@@ -1374,10 +1640,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       ? quickDownloadStates
       : message?.type === OPEN_SIDE_PANEL
         ? handleOpenSidePanel
-        : message?.type === "WNACG_BACKGROUND_SCAN" ? handleBackgroundScan
-          : message?.type === "WNACG_GET_SESSION_SCAN_STATUS" ? getSessionScanStatus
-            : message?.type === "WNACG_FLOATING_BATCH_DOWNLOAD" ? handleFloatingBatchDownload
-              : message?.type === "WNACG_BACKGROUND_ADD_WATCH" ? handleBackgroundAddWatch : null;
+        : message?.type === NATIVE_STATUS
+          ? handleNativeStatus
+          : message?.type === "WNACG_BACKGROUND_SCAN" ? handleBackgroundScan
+            : message?.type === "WNACG_GET_SESSION_SCAN_STATUS" ? getSessionScanStatus
+              : message?.type === "WNACG_FLOATING_BATCH_DOWNLOAD" ? handleFloatingBatchDownload
+                : message?.type === "WNACG_BACKGROUND_ADD_WATCH" ? handleBackgroundAddWatch : null;
   if (!handler) return false;
   const respondError = (error) => {
     const reason = readableDownloadException(error);
@@ -1463,6 +1731,22 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
       console.error("wnACG 合集恢复失败", error)
     );
   }
+});
+
+chrome.permissions?.onRemoved?.addListener((removed) => {
+  if (!removed?.permissions?.includes("nativeMessaging")) return;
+  void updateDirSummary(() => ({
+    native: {
+      permitted: false,
+      connected: false,
+      mounted: false,
+      writable: false,
+      libraryDir: "",
+      saveDir: "",
+      error: "",
+      updatedAt: new Date().toISOString()
+    }
+  })).catch(() => {});
 });
 
 void ensureRecovery().catch((error) => {

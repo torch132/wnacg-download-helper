@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { createMockLocks } from "./helpers/mock-locks.mjs";
 import { SimpleDOMParser } from "./helpers/simple-dom-parser.mjs";
 import { SESSION_INDEX_KEY, serializeArchiveIndex, withScanLock } from "../session-scan.js";
@@ -44,7 +49,8 @@ function createEnvironment({
   downloadError,
   collection,
   libraryFiles = null,
-  sidePanelOpenError = null
+  sidePanelOpenError = null,
+  native = null
 } = {}) {
   let local = {
     wnacgDirSummaryV1: initialSummary,
@@ -177,8 +183,17 @@ function createEnvironment({
         addListener(listener) {
           messageListener = listener;
         }
-      }
+      },
+      ...(native?.connectNative ? { connectNative: native.connectNative } : {})
     },
+    ...(native ? {
+      permissions: {
+        async contains({ permissions }) {
+          return Boolean(native.permitted && permissions?.includes("nativeMessaging"));
+        },
+        onRemoved: { addListener() {} }
+      }
+    } : {}),
     scripting: { async executeScript({ target }) { return [{ result: readSnapshot?.(target.tabId) }]; } },
     offscreen: {
       Reason: { DOM_PARSER: "DOM_PARSER" },
@@ -1985,4 +2000,257 @@ test("浮窗添加关注从标签第一页建基线，离屏解析并用已覆�
   assert.equal(env.fetchUrls.filter((url) => url.includes("page-1-tag")).length, 1);
   assert.deepEqual(env.offscreenCalls.map(({ reasons }) => reasons), [["DOM_PARSER"]]);
   assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
+function buildMinimalValidZip(entryName = "001.jpg", text = "native-zip-body") {
+  const nameBuf = Buffer.from(entryName, "utf8");
+  const dataBuf = Buffer.from(text, "utf8");
+  const lfh = Buffer.alloc(30 + nameBuf.length);
+  lfh.writeUInt32LE(0x04034b50, 0);
+  lfh.writeUInt16LE(20, 4);
+  lfh.writeUInt32LE(dataBuf.length, 18);
+  lfh.writeUInt32LE(dataBuf.length, 22);
+  lfh.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(lfh, 30);
+  const cdOff = lfh.length + dataBuf.length;
+  const cd = Buffer.alloc(46 + nameBuf.length);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE(20, 4);
+  cd.writeUInt16LE(20, 6);
+  cd.writeUInt32LE(dataBuf.length, 20);
+  cd.writeUInt32LE(dataBuf.length, 24);
+  cd.writeUInt16LE(nameBuf.length, 28);
+  nameBuf.copy(cd, 46);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(cdOff, 16);
+  return Buffer.concat([lfh, dataBuf, cd, eocd]);
+}
+
+function createRealNativeConnector(configPath, origin = "chrome-extension://test-ext-id/") {
+  const hostPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../native-host/host.mjs");
+  return () => {
+    const child = spawn(process.execPath, [hostPath, origin], {
+      env: { ...process.env, WNACG_HELPER_CONFIG: configPath },
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    const msgListeners = new Set();
+    const discListeners = new Set();
+    let buf = Buffer.alloc(0);
+    child.stdout.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32LE(0);
+        if (buf.length < 4 + len) break;
+        const msg = JSON.parse(buf.subarray(4, 4 + len).toString("utf8"));
+        buf = buf.subarray(4 + len);
+        for (const fn of [...msgListeners]) fn(msg);
+      }
+    });
+    child.on("exit", () => {
+      for (const fn of [...discListeners]) fn();
+    });
+    return {
+      onMessage: { addListener: (fn) => msgListeners.add(fn), removeListener: (fn) => msgListeners.delete(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.add(fn), removeListener: (fn) => discListeners.delete(fn) },
+      postMessage(msg) {
+        const body = Buffer.from(JSON.stringify(msg), "utf8");
+        const head = Buffer.alloc(4);
+        head.writeUInt32LE(body.length, 0);
+        child.stdin.write(Buffer.concat([head, body]));
+      },
+      disconnect() {
+        child.stdin.end();
+      }
+    };
+  };
+}
+
+test("Native Host 就绪时：浮窗 Check、添加关注与批量下载直连真实磁盘并完成无修正洗版，全程 0 弹侧栏", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wnacg-bg-native-"));
+  const rootDir = path.join(tmpDir, "韩漫");
+  const comicDir = path.join(rootDir, "后台漫画");
+  fs.mkdirSync(comicDir, { recursive: true });
+  const oldZipBytes = buildMinimalValidZip("old.jpg", "old-normal-edition");
+  const newZipBytes = buildMinimalValidZip("new.jpg", "new-uncensored-edition");
+  const oldZipPath = path.join(comicDir, "后台漫画 101話 [中国翻訳].zip");
+  fs.writeFileSync(oldZipPath, oldZipBytes);
+  const configPath = path.join(tmpDir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    libraryDir: rootDir,
+    saveDir: rootDir,
+    mountPoint: "/",
+    allowedOrigin: "chrome-extension://test-ext-id/"
+  }));
+
+  const fetchInitLog = [];
+  try {
+    const env = createEnvironment({
+      native: { permitted: true, connectNative: createRealNativeConnector(configPath) },
+      localState: {
+        version: 1,
+        watches: [{ id: "w1", prefix: "后台漫画", normalizedPrefix: "后台漫画", enabled: true, baselineAid: "100", baselineKind: "series" }],
+        updates: [],
+        quickDownloads: [],
+        activity: [],
+        lastScanAt: null
+      },
+      scanFetch: async (url, options) => {
+        fetchInitLog.push({ url, options });
+        if (url.includes("albums-index")) {
+          return new Response(`
+            <li class="gallary_item"><div class="title"><a href="/photos-index-aid-101.html">后台漫画 101話 [無修正] [中国翻訳]</a></div></li>
+            <li class="gallary_item"><div class="title"><a href="/photos-index-aid-100.html">后台漫画 100話 [中国翻訳]</a></div></li>
+          `);
+        }
+        if (url.includes("download-index-aid-101")) {
+          return new Response(downloadPage(101, "后台漫画 101話 [無修正] [中国翻訳]"));
+        }
+        if (url.includes("test-101.zip")) {
+          return new Response(newZipBytes, {
+            status: 200,
+            headers: {
+              "content-type": "application/zip",
+              "content-length": String(newZipBytes.length)
+            }
+          });
+        }
+        return new Response("<html></html>");
+      }
+    });
+    await importBackground("bg-native-e2e");
+
+    // 1. 来源校验：恶意站被拒绝，wnACG 站与 app.html 放行并同步 wnacgDirSummaryV1.native
+    assert.equal((await env.message({ type: "WNACG_NATIVE_STATUS" }, { tab: { url: "https://evil.example/" } })).ok, false);
+    const status = await env.message({ type: "WNACG_NATIVE_STATUS" }, { id: "test-ext-id", url: "chrome-extension://test-ext-id/app.html" });
+    assert.equal(status.ok, true);
+    assert.equal(status.connected, true);
+    assert.equal(status.mounted, true);
+    assert.equal(status.writable, true);
+    assert.equal(env.local.wnacgDirSummaryV1.native.mounted, true);
+
+    // 2. 无 session 索引直接执行 WNACG_BACKGROUND_SCAN，实盘识别无修正待替换候选
+    const scanRes = await env.scanMessage("WNACG_BACKGROUND_SCAN");
+    assert.equal(scanRes.ok, true);
+    assert.equal(scanRes.backend, "native");
+    assert.equal(scanRes.totalAdded, 1);
+    const candidate = env.local.wnacgStateV1.updates.find((u) => u.aid === "101");
+    assert.ok(candidate);
+    assert.ok(candidate.replacement, "应识别出实盘中的唯一普通版作为待替换旧档");
+
+    // 3. 浮窗批量下载：经 SW fetch(credentials:'omit', cache:'no-store') 直写临时目录并自动删旧版
+    const dlRes = await batchMessage(env, ["album:101"], "selected");
+    assert.equal(dlRes.ok, true);
+    assert.equal(dlRes.backend, "native");
+    assert.equal(dlRes.succeeded, 1);
+    assert.equal(dlRes.hasReplacementNotice, false);
+    assert.equal(env.downloadCalls, 0, "Native 模式不应走 Chrome Downloads");
+
+    const zipFetch = fetchInitLog.find((item) => item.url.includes("test-101.zip"));
+    assert.equal(zipFetch.options.credentials, "omit");
+    assert.equal(zipFetch.options.cache, "no-store");
+
+    const savedRec = env.local.wnacgStateV1.updates.find((u) => u.aid === "101");
+    assert.equal(savedRec.status, "downloaded");
+    assert.equal(savedRec.downloadMethod, "native-host");
+    assert.equal(savedRec.replacedFilePath, "后台漫画/后台漫画 101話 [中国翻訳].zip");
+    assert.equal(fs.existsSync(oldZipPath), false, "旧普通版 ZIP 应已安全删除");
+    const newZipPath = path.join(rootDir, savedRec.savedRelativePath);
+    assert.deepEqual(fs.readFileSync(newZipPath), newZipBytes);
+
+    // 4. 添加关注直连实盘扫描去重，不要求侧栏刷新索引
+    const addRes = await addWatchMessage(env, "新漫画");
+    assert.equal(addRes.ok, true);
+    assert.equal(addRes.backend, "native");
+    assert.equal(addRes.sessionIndexNeedsRefresh, false);
+    assert.deepEqual(env.sidePanelOpenCalls, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Native Host 已连接但外置盘未挂载时，Check 与批量下载明确报错且绝不静默回退 Chrome Downloads", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wnacg-bg-unmounted-"));
+  const configPath = path.join(tmpDir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    libraryDir: "/Volumes/wnacg-unmounted-test-vol/韩漫",
+    saveDir: "/Volumes/wnacg-unmounted-test-vol/韩漫",
+    mountPoint: "/Volumes/wnacg-unmounted-test-vol",
+    allowedOrigin: "chrome-extension://test-ext-id/"
+  }));
+  try {
+    const env = createEnvironment({
+      native: { permitted: true, connectNative: createRealNativeConnector(configPath) },
+      localState: {
+        version: 1,
+        watches: [{ id: "w1", prefix: "后台漫画", normalizedPrefix: "后台漫画", enabled: true, baselineAid: "100", baselineKind: "series" }],
+        updates: [batchRecord(101)],
+        quickDownloads: [],
+        activity: [],
+        lastScanAt: null
+      }
+    });
+    await importBackground("bg-native-unmounted");
+
+    const scanRes = await env.scanMessage("WNACG_BACKGROUND_SCAN");
+    assert.equal(scanRes.ok, false);
+    assert.equal(scanRes.state, "native_unmounted");
+    assert.match(scanRes.message, /外置盘未挂载/);
+
+    const dlRes = await batchMessage(env, ["album:101"], "selected");
+    assert.equal(dlRes.ok, false);
+    assert.equal(dlRes.state, "native_unmounted");
+    assert.equal(env.downloadCalls, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Native Host 未安装或未授权时，无缝回退至既有会话索引与 Chrome Downloads 行为", async () => {
+  const env = createEnvironment({
+    native: {
+      permitted: true,
+      connectNative() {
+        const discListeners = new Set();
+        return {
+          onMessage: { addListener() {}, removeListener() {} },
+          onDisconnect: { addListener: (fn) => discListeners.add(fn), removeListener: (fn) => discListeners.delete(fn) },
+          postMessage() {
+            queueMicrotask(() => {
+              for (const fn of [...discListeners]) fn();
+            });
+          },
+          disconnect() {}
+        };
+      }
+    },
+    localState: {
+      version: 1,
+      watches: [{ id: "w1", prefix: "后台漫画", normalizedPrefix: "后台漫画", enabled: true, baselineAid: "100", baselineKind: "series" }],
+      updates: [batchRecord(101)],
+      quickDownloads: [],
+      activity: [],
+      lastScanAt: null
+    }
+  });
+  await importBackground("bg-native-fallback");
+
+  // 未安装时 Check 回退到 session_index_missing
+  const scanRes = await env.scanMessage("WNACG_BACKGROUND_SCAN");
+  assert.equal(scanRes.ok, false);
+  assert.equal(scanRes.state, "session_index_missing");
+
+  // 未安装时批量下载回退到 Chrome Downloads
+  const running = batchMessage(env, ["album:101"], "selected");
+  await waitFor(() => env.downloads.has(901), "应回退到 Chrome Downloads");
+  await finishFloating(env, 901);
+  const dlRes = await running;
+  assert.equal(dlRes.ok, true);
+  assert.equal(dlRes.backend, undefined);
+  assert.equal(dlRes.succeeded, 1);
 });
