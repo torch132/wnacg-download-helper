@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
+import { createMockLocks } from "./helpers/mock-locks.mjs";
 import { SimpleDOMParser } from "./helpers/simple-dom-parser.mjs";
 
 const APP_HTML = await readFile(new URL("../app.html", import.meta.url), "utf8");
@@ -273,7 +274,7 @@ async function createSidePanelEnv({
   if (sessionStorage[INTENT_KEY]) {
     sessionStorage[INTENT_KEY] = [makePanelIntent(sessionStorage[INTENT_KEY])];
   }
-  let lockTail = Promise.resolve();
+  const mockLocks = createMockLocks();
   const storageListeners = new Set();
   const runtimeListeners = new Set();
   const visits = [];
@@ -329,13 +330,7 @@ async function createSidePanelEnv({
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
     value: {
-      locks: {
-        request(_name, op) {
-          const next = lockTail.then(op);
-          lockTail = next.catch(() => {});
-          return next;
-        }
-      }
+      locks: mockLocks
     }
   });
   globalThis.document = dom;
@@ -478,9 +473,9 @@ async function createSidePanelEnv({
       });
     },
     async flush() {
-      await lockTail;
+      await mockLocks.flush();
       await setImmediate();
-      await lockTail;
+      await mockLocks.flush();
       await setImmediate();
     },
     cleanup() {
@@ -993,7 +988,7 @@ test("标签第 1 页无 page-1- 前缀时直接复用当前快照，且不重�
 });
 
 test("readCurrentPageSnapshot 放行主页、/albums 前缀与 /search/ 页面", async () => {
-  const appSource = await readFile(new URL("../app.js", import.meta.url), "utf8");
+  const appSource = await readFile(new URL("../update-scan.js", import.meta.url), "utf8");
   const start = appSource.indexOf("func: () => {");
   const end = appSource.indexOf("\n    }\n  });\n  const snapshot =", start);
   assert.ok(start !== -1 && end > start, "应找到 readCurrentPageSnapshot 注入函数");
@@ -1396,6 +1391,9 @@ test("Check(intent=scan) 在漫画库为 prompt 时不无手势请求权限，�
     assert.deepEqual(libA.requestModes, ["read"], "独立漫画库应仅申请只读 read 权限且只弹窗一次");
     assert.equal(envA.visits.length, 1, "授权成功后必须立刻自动执行检查更新，无需第二次点击");
     assert.equal(envA.state().updates[0].aid, "9602");
+    const archive = envA.session().wnacgLocalArchiveSessionCache;
+    assert.deepEqual(archive.coveredPrefixes, ["一键授权漫"]);
+    assert.equal(envA.storageKey("wnacgDirSummaryV1").sessionIndexReady, true);
     assert.equal(envA.id("directory-drawer").hidden, true, "授权并开扫后应自动收起目录抽屉");
     assert.equal(envA.id("panel-intent-action").hidden, true);
     assert.equal(envA.id("panel-intent-banner").dataset.tone, "success");
@@ -1629,6 +1627,37 @@ test("保存目录授权尚未完成时收到 Check，漫画库只读扫描立�
     await authorizing;
     await env.flush();
     assert.equal(env.visits.length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("会话快照中的唯一旧档在真实目录变得有歧义时仍写入新版并保留旧档", async () => {
+  const comicName = "快照洗版漫";
+  const original = `${comicName} 2話.zip`;
+  const second = `${comicName} 第2話.zip`;
+  const files = new Map([[original, new Uint8Array(VALID_ZIP)]]);
+  const library = makeRootDir("漫画库", new Map([[comicName, makeMemoryFolder(files)]]));
+  const env = await createSidePanelEnv({
+    library,
+    initial: {
+      watches: [{ id: "w", prefix: comicName, enabled: true }],
+      updates: [makeChapter("901", {
+        watchId: "w", comicName, title: `${comicName} 2話 [無修正]`, zipUrl: `${DL_HOST}/901.zip`
+      })]
+    }
+  });
+  try {
+    assert.equal(env.state().updates[0].replacement.fileName, original);
+    assert.equal(env.storageKey("wnacgDirSummaryV1").sessionIndexReady, true);
+    files.set(second, new Uint8Array(VALID_ZIP));
+    await env.id("download-selected-btn").fire("click");
+    await env.flush();
+    assert.equal(env.state().updates[0].status, "downloaded");
+    assert.equal(files.has(original), true);
+    assert.equal(files.has(second), true);
+    assert.match(env.state().updates[0].replacementCleanupError, /本地文件与检查结果不一致/);
+    assert.equal(env.storageKey("wnacgDirSummaryV1").sessionIndexReady, false);
   } finally {
     env.cleanup();
   }

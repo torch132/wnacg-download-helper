@@ -4,8 +4,6 @@ import {
   buildBaselineFromDownloadItems,
   buildTagPageScanPlan,
   createUpdateCandidates,
-  filterAlbumsAfterBaselines,
-  findReachedBaselineIds,
   findLongestPrefixMatch,
   formatBaselineLabel,
   isAllowedDownloadUrl,
@@ -15,8 +13,6 @@ import {
   parseDownloadPageHtml,
   parseTagListingUrl,
   reconcileEquivalentChapterUpdates,
-  resolveDownloadItemsManifest,
-  shouldInspectCollection,
   splitTitleTags,
   transitionUpdate
 } from "./core.js";
@@ -45,11 +41,14 @@ import {
 
 import { SIDE_PANEL_INTENT_KEY, SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 
-const CATEGORY_URL = "https://www.wnacg.com/albums-index-cate-20.html";
-const MAX_SCAN_PAGES = 20;
-const MAX_TAG_SCAN_PAGES = 15;
-const REQUEST_TIMEOUT_MS = 20_000;
-const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
+import {
+  MAX_SCAN_PAGES, MAX_TAG_SCAN_PAGES, collectCurrentPageMatches, fetchText, loadAlbumPage,
+  readPageSnapshot, resolveDownloadItems, runUpdateScan
+} from "./update-scan.js";
+import {
+  EMPTY_PROGRESS, invalidateSessionArchive, readSessionArchive, saveSessionArchive,
+  serializeArchiveIndex, updateDirSummary, withScanLock
+} from "./session-scan.js";
 
 const DIR_SUMMARY_THROTTLE_MS = 150;
 
@@ -62,6 +61,7 @@ let lastLibraryCheckedAt = null;
 let currentPageSnapshot = null;
 let editingWatchId = null;
 let busy = false;
+let panelScan = false;
 let permissionPending = false;
 let savePermissionPending = false;
 let pendingExternalSync = false;
@@ -175,10 +175,10 @@ function buildDirSummary() {
       name: directoryHandle?.name || "",
       permission: lastDirectoryPermission
     },
-    busy,
-    busyText: busy ? lastBusyText : "",
-    progress: busy ? { ...lastProgressState } : { current: 0, total: 0, label: "" },
-    updatedAt: new Date().toISOString()
+    panelScan,
+    panelBusy: busy,
+    panelBusyText: busy ? lastBusyText : "",
+    panelProgress: busy ? { ...lastProgressState } : EMPTY_PROGRESS
   };
 }
 
@@ -193,7 +193,13 @@ function persistDirSummaryNow() {
   }
   if (!globalThis.chrome?.storage?.local?.set) return;
   lastDirSummaryWrittenAt = Date.now();
-  void chrome.storage.local.set({ [DIR_SUMMARY_KEY]: buildDirSummary() }).catch(() => {});
+  const panel = buildDirSummary();
+  return updateDirSummary((summary) => ({
+    ...panel,
+    ...(summary.backgroundScan?.busy ? {} : {
+      busy: panel.panelBusy, busyText: panel.panelBusyText, progress: panel.panelProgress
+    })
+  })).catch(() => {});
 }
 
 function scheduleDirSummarySync(immediate = true) {
@@ -410,7 +416,7 @@ function applyPanelIntent(payload, { fromColdStart = false } = {}) {
       return;
     }
     setActiveView("updates");
-    if (busy) {
+    if (busy || panelScan) {
       setPanelIntentBanner(
         "检查任务正在进行中，完成后可直接关闭右侧侧栏，页面浮窗实时同步。",
         "info"
@@ -481,8 +487,10 @@ async function init() {
     await refreshLibraryStatus();
     return false;
   });
-  const imported = libraryReady
-    ? await importCurrentPageMatches(state.watches, new Map(), { persist: true })
+  const imported = libraryReady && queuedPanelIntent?.intent !== "scan"
+    ? await applyCandidateAlbums((await collectCurrentPageMatches(currentPageSnapshot, state.watches, {
+      scanTagPages: false, hasLocalReplacement
+    })).albums, state.watches)
     : [];
   if (imported.length > 0) {
     await commitState((latest) => {
@@ -542,57 +550,8 @@ async function resolveSnapshotTabId() {
   return activeTab?.id ?? null;
 }
 
-async function readCurrentPageSnapshot() {
-  if (!globalThis.chrome?.tabs?.query || !globalThis.chrome?.scripting?.executeScript) {
-    return null;
-  }
-  const targetTabId = await resolveSnapshotTabId();
-  if (!targetTabId) return null;
-
-  const [execution] = await chrome.scripting.executeScript({
-    target: { tabId: targetTabId },
-    func: () => {
-      if (location.hostname !== "www.wnacg.com") return null;
-      const detailAid = location.pathname.match(/^\/photos-index-aid-(\d+)\.html$/i)?.[1];
-      if (detailAid) {
-        const title = document.querySelector('meta[property="og:title"]')?.content || document.title;
-        return { url: location.href, title, albums: [], detailAid };
-      }
-      if (
-        location.pathname !== "/" &&
-        !location.pathname.startsWith("/albums") &&
-        !location.pathname.startsWith("/search/")
-      ) return null;
-      const seenAids = new Set();
-      const albums = [];
-      for (const item of document.querySelectorAll(".gallary_item")) {
-        const link =
-          item.querySelector('.title a[href*="photos-index-aid-"]') ||
-          item.querySelector('a[href*="photos-index-aid-"]');
-        if (!link) continue;
-        const href = link.getAttribute("href") || "";
-        const aid = href.match(/photos-index-aid-(\d+)\.html/i)?.[1];
-        const title = String(link.getAttribute("title") || link.textContent || "").trim();
-        if (!aid || !title || seenAids.has(aid)) continue;
-        seenAids.add(aid);
-        const isCollection = [...item.querySelectorAll(".sr_ctag")]
-          .some((node) => String(node.textContent || "").trim() === "合集");
-        albums.push({
-          aid,
-          title,
-          url: new URL(href, location.href).href,
-          isCollection
-        });
-      }
-      return { url: location.href, title: document.title, albums };
-    }
-  });
-  const snapshot = execution?.result;
-  return snapshot?.detailAid || snapshot?.albums?.length ? snapshot : null;
-}
-
 async function refreshCurrentPageSnapshot() {
-  currentPageSnapshot = await readCurrentPageSnapshot().catch(() => null);
+  currentPageSnapshot = await resolveSnapshotTabId().then(readPageSnapshot).catch(() => null);
   return currentPageSnapshot;
 }
 
@@ -612,86 +571,6 @@ async function applyCandidateAlbums(albums, watches) {
     added = result.added;
   });
   return added;
-}
-
-async function importCurrentPageMatches(
-  watches,
-  collectionCache = new Map(),
-  { includeCurrentPage = false, persist = true } = {}
-) {
-  if (!currentPageSnapshot?.albums?.length || watches.length === 0) return [];
-  const albums = await expandMatchedCollections(
-    currentPageSnapshot.albums,
-    watches,
-    collectionCache
-  );
-  const isTagPage = buildTagPageScanPlan(currentPageSnapshot.url, MAX_TAG_SCAN_PAGES).length > 0;
-  const candidateAlbums = isTagPage || includeCurrentPage
-    ? albums
-    : filterAlbumsAfterBaselines(albums, watches, hasLocalReplacement);
-  if (!persist) {
-    return candidateAlbums;
-  }
-  return applyCandidateAlbums(candidateAlbums, watches);
-}
-
-async function importCurrentTagPages(
-  watches,
-  { includeCurrentPage = false, collectionCache = new Map(), persist = true } = {}
-) {
-  const plan = buildTagPageScanPlan(
-    currentPageSnapshot?.url,
-    MAX_TAG_SCAN_PAGES
-  );
-  if (plan.length === 0) {
-    const result = await importCurrentPageMatches(watches, collectionCache, {
-      includeCurrentPage,
-      persist
-    });
-    return {
-      added: persist ? result : [],
-      albums: persist ? [] : result,
-      pagesScanned: 0
-    };
-  }
-
-  const added = [];
-  const collectedAlbums = [];
-  const seenPageSignatures = new Set();
-  // 通过页码而非严格 URL 字符串匹配当前页，兼容第 1 页无 "page-1-" 前缀的真实标签 URL。
-  const currentPage = parseTagListingUrl(currentPageSnapshot?.url)?.page;
-
-  for (const entry of plan) {
-    setScanProgress(entry.page, plan.length, "正在读取当前标签历史章节");
-    let albums;
-    if (entry.page === currentPage) {
-      albums = currentPageSnapshot.albums;
-    } else {
-      try {
-        const html = await fetchText(entry.url);
-        albums = parseAlbumListHtml(html, { baseUrl: entry.url });
-      } catch (error) {
-        if (error instanceof WnacgParseError && /未找到 \.gallary_item/.test(error.message)) {
-          break;
-        }
-        throw error;
-      }
-    }
-
-    if (albums.length === 0) break;
-    const signature = albums.map((album) => album.aid).join(",");
-    if (seenPageSignatures.has(signature)) break;
-    seenPageSignatures.add(signature);
-
-    const expandedAlbums = await expandMatchedCollections(albums, watches, collectionCache);
-    if (persist) {
-      added.push(...await applyCandidateAlbums(expandedAlbums, watches));
-    } else {
-      collectedAlbums.push(...expandedAlbums);
-    }
-  }
-
-  return { added, albums: collectedAlbums, pagesScanned: seenPageSignatures.size };
 }
 
 function collectElements() {
@@ -840,92 +719,6 @@ function syncDirectoryOverview() {
   }
 }
 
-function pageUrl(page) {
-  return page === 1
-    ? CATEGORY_URL
-    : `https://www.wnacg.com/albums-index-page-${page}-cate-20.html`;
-}
-
-async function fetchText(url) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const response = await fetch(url, {
-      cache: "no-store",
-      // wnACG 会根据当前浏览器会话返回下载页；省略 Cookie 时会伪装成 404。
-      credentials: "include",
-      signal: controller.signal
-    });
-    if (!response.ok) {
-      throw new Error(`请求失败（HTTP ${response.status}）：${url}`);
-    }
-    return await response.text();
-  } catch (error) {
-    if (error?.name === "AbortError") {
-      throw new Error(`请求超时：${url}`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function resolveDownloadItems(album) {
-  const sourceAid = String(album?.sourceAid || album?.aid || "");
-  const manifest = await resolveDownloadItemsManifest({
-    sourceAid,
-    title: album?.title,
-    downloadPageUrl: album?.downloadPageUrl,
-    isCollection: Boolean(album?.isCollection),
-    fetchText
-  });
-  return manifest.items;
-}
-
-async function expandMatchedCollections(albums, watches, cache = new Map()) {
-  const expanded = [];
-  for (const album of albums) {
-    const watch = findLongestPrefixMatch(album?.title, watches);
-    if (!shouldInspectCollection(album, watch)) {
-      expanded.push(album);
-      continue;
-    }
-    const sourceAid = String(album.aid);
-    const knownCollection = Boolean(
-      album.isCollection || (watch?.isCollection && sourceAid === String(watch.baselineAid || ""))
-    );
-    if (!cache.has(sourceAid)) {
-      cache.set(sourceAid, resolveDownloadItems({
-        ...album,
-        isCollection: knownCollection
-      }));
-    }
-    const items = await cache.get(sourceAid);
-    if (!items[0]?.isCollection) {
-      expanded.push(album);
-      continue;
-    }
-    for (const item of items) {
-      expanded.push({
-        ...item,
-        title: item.title,
-        url: `https://www.wnacg.com/photos-index-aid-${item.downloadAid}.html`,
-        sourceUrl: `https://www.wnacg.com/photos-index-aid-${item.downloadAid}.html`,
-        collectionTitle: album.title,
-        watchId: watch.id,
-        isCollection: true
-      });
-    }
-  }
-  return expanded;
-}
-
-async function loadAlbumPage(page) {
-  const url = pageUrl(page);
-  const html = await fetchText(url);
-  return parseAlbumListHtml(html, { baseUrl: url });
-}
-
 async function areSameDirectories(first, second) {
   if (!first || !second) return false;
   if (first === second) return true;
@@ -976,6 +769,7 @@ async function handlePanelIntentAction() {
       authorized = true;
     } else {
       libraryHandle = await chooseLibraryDirectory();
+      await invalidateSessionArchive();
       if (!await refreshLocalArchiveIndex(false)) {
         showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
         return;
@@ -1014,12 +808,13 @@ async function handleDirectoryAction() {
     }
     if (!directoryUpdated) {
       directoryHandle = await chooseDirectory();
+      await invalidateSessionArchive();
       await refreshDirectoryStatus();
       directoryUpdated = true;
       showToast(`已选择目录：${directoryHandle.name}`, "success");
     }
     if (!busy && directoryUpdated && libraryHandle && await areSameDirectories(directoryHandle, libraryHandle) && !busy && !permissionPending) {
-      const libraryReady = await refreshLocalArchiveIndex(false).catch(() => false);
+      const libraryReady = await refreshLocalArchiveIndex(false, [], { includeSave: true }).catch(() => false);
       if (libraryReady) renderAll();
     }
   } catch (error) {
@@ -1030,7 +825,9 @@ async function handleDirectoryAction() {
 }
 
 async function refreshDirectoryStatus() {
-  const permission = await queryDirectoryPermission(directoryHandle);
+  const handle = directoryHandle;
+  const permission = await queryDirectoryPermission(handle);
+  if (handle !== directoryHandle) return;
   lastDirectoryPermission = permission;
   const statusElement = elements["directory-status"];
   const nameElement = elements["directory-name"];
@@ -1114,6 +911,7 @@ async function handleLibraryAction() {
     if (!authorized) {
       // 恢复授权未完成或需更换目录时，回落到目录选择器，避免被困在 prompt 态无法换选目录。
       libraryHandle = await chooseLibraryDirectory();
+      await invalidateSessionArchive();
       if (!await refreshLocalArchiveIndex(false)) {
         showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
         return;
@@ -1197,7 +995,7 @@ function hasLocalReplacement(album, watch) {
 async function refreshLocalArchiveIndex(
   requestPermission = false,
   extraComicNames = [],
-  { permissionAlreadyGranted = false } = {}
+  { permissionAlreadyGranted = false, includeSave = !savePermissionPending } = {}
 ) {
   localArchiveIndex = null;
   localArchiveCount = 0;
@@ -1213,12 +1011,14 @@ async function refreshLocalArchiveIndex(
     ...state.updates.map((record) => record.comicName),
     ...extraComicNames
   ];
+  const root = libraryHandle;
+  const { directoryRevision } = await readSessionArchive();
   const index = await scanLocalArchiveIndex(
-    libraryHandle,
+    root,
     comicNames,
     "library"
   );
-  if (directoryHandle && lastDirectoryPermission === "granted" && !savePermissionPending) {
+  if (includeSave && directoryHandle && lastDirectoryPermission === "granted") {
     try {
       const sameRoot = directoryHandle === libraryHandle ||
         await directoryHandle.isSameEntry?.(libraryHandle);
@@ -1284,6 +1084,11 @@ async function refreshLocalArchiveIndex(
     });
   }
   await refreshLibraryStatus();
+  try {
+    await saveSessionArchive(serializeArchiveIndex(index, { libraryName: root.name, directoryRevision }));
+  } catch (error) {
+    showToast(readableError(error), "warning");
+  }
   return true;
 }
 
@@ -1342,7 +1147,9 @@ async function handleWatchSubmit(event) {
     };
 
     // 先以非持久化模式抓完当前页/标签页候选，成功后再在单次锁内原子落盘，避免中途报错留下半提交状态。
-    const tagImport = await importCurrentTagPages([watch], { includeCurrentPage: true, persist: false });
+    const tagImport = await collectCurrentPageMatches(currentPageSnapshot, [watch], {
+      includeCurrentPage: true, report: setScanProgress
+    });
     let imported = [];
     await commitState((latest) => {
       if (editingWatchId) {
@@ -1514,17 +1321,32 @@ function cancelWatchEdit() {
   elements["watch-cancel-edit"]?.setAttribute("hidden", "");
 }
 
-async function scanForUpdates({
-  allowPermissionRequest = true,
-  skipLibraryIndexRefresh = false
-} = {}) {
-  if (busy || permissionPending) return;
+async function scanForUpdates(options = {}) {
+  if (busy || permissionPending || panelScan) return;
+  try {
+    const result = await withScanLock(async () => {
+      panelScan = true;
+      try {
+        return await scanFromPanel(options);
+      } finally {
+        panelScan = false;
+        await persistDirSummaryNow();
+      }
+    });
+    if (result?.state === "scan_busy") showToast("检查更新正在进行中。", "info");
+  } catch (error) {
+    showToast(readableError(error), "error");
+  }
+}
+
+async function scanFromPanel({ allowPermissionRequest = true, skipLibraryIndexRefresh = false }) {
   const watches = state.watches.filter((watch) => watch.enabled);
   if (watches.length === 0) {
     showToast("请先添加并启用至少一个关注项。", "warning");
     return;
   }
 
+  const scanIntent = activePanelIntent?.intent === "scan" ? activePanelIntent : null;
   pendingPanelIntent = null;
   if (!skipLibraryIndexRefresh) {
     setBusy(true, "正在核对本地漫画库…");
@@ -1571,186 +1393,22 @@ async function scanForUpdates({
     setDirectoryDrawerOpen(false);
   }
   setBusy(true, "正在检查更新…");
-  const reachedBoundary = new Map(watches.map((watch) => [watch.id, false]));
-  const newestMatches = new Map();
-  const newestCollectionMatches = new Map();
-  // 单次手动检查全程共享同一份父合集清单缓存，避免当前页导入与合集复查重复抓取同一下载页。
-  const collectionCache = new Map();
-  const collectionErrors = [];
-  let directCollectionsScanned = 0;
-  let pagesScanned = 0;
-  let tagPagesScanned = 0;
-  let totalAdded = 0;
-
   try {
-    await refreshCurrentPageSnapshot();
-    const tagImport = await importCurrentTagPages(watches, { collectionCache });
-    tagPagesScanned = tagImport.pagesScanned;
-    totalAdded += tagImport.added.length;
-    for (const watch of watches) {
-      if (!watch.isCollection || !watch.baselineAid) continue;
-      setScanProgress(0, MAX_SCAN_PAGES, `正在复查合集“${watch.prefix}”`);
-      const sourceAid = String(watch.baselineAid);
-      try {
-        if (!collectionCache.has(sourceAid)) {
-          collectionCache.set(sourceAid, resolveDownloadItems({
-            aid: sourceAid,
-            title: watch.prefix,
-            isCollection: true
-          }));
-        }
-        const items = await collectionCache.get(sourceAid);
-        const albums = items.map((item) => ({
-          ...item,
-          watchId: watch.id,
-          url: `https://www.wnacg.com/photos-index-aid-${item.downloadAid}.html`
-        }));
-        const addedFromCollection = await applyCandidateAlbums(albums, [watch]);
-        totalAdded += addedFromCollection.length;
-        const baseline = buildBaselineFromDownloadItems({ aid: sourceAid, title: watch.prefix }, items);
-        const mergedChapterIds = [...new Set([
-          ...(watch.collectionBaselineChapterIds || []).map(String),
-          ...baseline.collectionBaselineChapterIds
-        ])];
-        const updatedAt = new Date().toISOString();
-        watch.collectionBaselineAid = baseline.collectionBaselineAid;
-        watch.collectionBaselineChapterIds = mergedChapterIds;
-        watch.baselineTitle = baseline.title;
-        watch.updatedAt = updatedAt;
-        await commitState((latest) => {
-          const targetWatch = latest.watches.find((item) => item.id === watch.id);
-          if (!targetWatch) return;
-          targetWatch.collectionBaselineAid = baseline.collectionBaselineAid;
-          targetWatch.collectionBaselineChapterIds = [...new Set([
-            ...(targetWatch.collectionBaselineChapterIds || []).map(String),
-            ...baseline.collectionBaselineChapterIds
-          ])];
-          targetWatch.baselineTitle = baseline.title;
-          targetWatch.updatedAt = updatedAt;
-        });
-        reachedBoundary.set(watch.id, true);
-        directCollectionsScanned += 1;
-      } catch (error) {
-        // 单个合集复查失败时仅记录错误并继续扫描其余关注项，不中断整轮检查。
-        const reason = readableError(error);
-        collectionErrors.push(`“${watch.prefix}”：${reason}`);
-        await commitState((latest) => {
-          addActivity(latest, "error", `复查合集“${watch.prefix}”失败：${reason}`);
-        });
-      }
-    }
-    for (let page = 1; page <= MAX_SCAN_PAGES && ![...reachedBoundary.values()].every(Boolean); page += 1) {
-      pagesScanned = page;
-      setScanProgress(page, MAX_SCAN_PAGES, "正在读取韩漫/汉化栏目");
-      const albums = await loadAlbumPage(page);
-      const expandedAlbums = await expandMatchedCollections(albums, watches, collectionCache);
-      const eligibleAlbums = filterAlbumsAfterBaselines(expandedAlbums, watches, hasLocalReplacement);
-      for (const album of expandedAlbums) {
-        if (!album.isCollection) continue;
-        const watch = watches.find((item) => item.id === album.watchId) ||
-          findLongestPrefixMatch(album.title, watches);
-        if (!watch) continue;
-        const previous = newestCollectionMatches.get(watch.id);
-        if (!previous || Number(album.sourceAid) > Number(previous.sourceAid)) {
-          newestCollectionMatches.set(watch.id, {
-            sourceAid: album.sourceAid,
-            newest: album,
-            chapterIds: new Set([String(album.downloadAid)])
-          });
-        } else if (Number(album.sourceAid) === Number(previous.sourceAid)) {
-          previous.chapterIds.add(String(album.downloadAid));
-          if (Number(album.downloadAid) > Number(previous.newest.downloadAid)) {
-            previous.newest = album;
-          }
-        }
-      }
-      for (const album of albums) {
-        const watch = findLongestPrefixMatch(album.title, watches);
-        if (!watch) continue;
-        if (!newestMatches.has(watch.id)) newestMatches.set(watch.id, album);
-      }
-
-      const addedOnPage = await applyCandidateAlbums(eligibleAlbums, watches);
-      totalAdded += addedOnPage.length;
-
-      for (const watchId of findReachedBaselineIds(albums, watches)) {
-        reachedBoundary.set(watchId, true);
-      }
-      if ([...reachedBoundary.values()].every(Boolean)) break;
-    }
-
-    const incomplete = watches.filter((watch) => !reachedBoundary.get(watch.id));
-    const watchPatches = new Map();
-    for (const watch of watches) {
-      if (!reachedBoundary.get(watch.id)) continue;
-      const newest = newestMatches.get(watch.id);
-      const collection = newestCollectionMatches.get(watch.id);
-      if (collection && Number(collection.sourceAid) >= Number(watch.baselineAid)) {
-        const previousIds = String(collection.sourceAid) === String(watch.baselineAid) &&
-          Array.isArray(watch.collectionBaselineChapterIds)
-          ? watch.collectionBaselineChapterIds : [];
-        watchPatches.set(watch.id, {
-          baselineAid: collection.sourceAid,
-          collectionBaselineAid: collection.newest.downloadAid,
-          collectionBaselineChapterIds: [...new Set([
-            ...previousIds.map(String),
-            ...collection.chapterIds
-          ])],
-          baselineTitle: collection.newest.title,
-          isCollection: true,
-          baselineKind: "series",
-          updatedAt: new Date().toISOString()
-        });
-      } else if (newest && Number(newest.aid) > Number(watch.baselineAid)) {
-        // 已排除合集的普通单话直接用已知 newest 原子构造基线补丁，不再发起冗余下载页请求；
-        // 若需检查合集，则先复用本轮缓存算好完整补丁再一次性写入，避免半更新撕裂。
-        let baseline;
-        if (shouldInspectCollection(newest, watch)) {
-          const sourceAid = String(newest.aid);
-          if (!collectionCache.has(sourceAid)) {
-            collectionCache.set(sourceAid, resolveDownloadItems(newest));
-          }
-          const items = await collectionCache.get(sourceAid);
-          baseline = buildBaselineFromDownloadItems(newest, items);
-        } else {
-          baseline = { aid: newest.aid, title: newest.title, kind: "series" };
-        }
-        watchPatches.set(watch.id, {
-          baselineAid: baseline.aid,
-          baselineTitle: baseline.title,
-          isCollection: Boolean(baseline.isCollection),
-          collectionBaselineAid: baseline.collectionBaselineAid || null,
-          collectionBaselineChapterIds: baseline.collectionBaselineChapterIds || null,
-          baselineKind: "series",
-          updatedAt: new Date().toISOString()
-        });
-      }
-    }
-
-    const scanFinishedAt = new Date().toISOString();
-    const hasWarnings = incomplete.length > 0 || collectionErrors.length > 0;
-    await commitState((latest) => {
-      for (const targetWatch of latest.watches) {
-        const patch = watchPatches.get(targetWatch.id);
-        if (patch) Object.assign(targetWatch, patch);
-      }
-      latest.lastScanAt = scanFinishedAt;
-      addActivity(
-        latest,
-        hasWarnings ? "warning" : "success",
-        `${tagPagesScanned ? `扫描标签 ${tagPagesScanned} 页、` : ""}${directCollectionsScanned ? `复查合集 ${directCollectionsScanned} 项、` : ""}扫描栏目 ${pagesScanned} 页，发现 ${totalAdded} 个新章节${
-          incomplete.length ? `；${incomplete.length} 个关注项未到达基线` : ""
-        }${collectionErrors.length ? `；${collectionErrors.length} 个合集复查失败` : ""}。`
-      );
+    const result = await runUpdateScan({
+      watches,
+      sourceTabId: scanIntent?.sourceTabId || await resolveSnapshotTabId(),
+      archiveIndex: localArchiveIndex,
+      report: setScanProgress,
+      commit: commitState
     });
     renderAll();
     showToast(
-      collectionErrors.length
-        ? `发现 ${totalAdded} 个更新，但有 ${collectionErrors.length} 个合集复查失败。`
-        : incomplete.length
-          ? `发现 ${totalAdded} 个更新，但扫描到 20 页仍有基线未找到。`
-          : `检查完成，发现 ${totalAdded} 个新章节。`,
-      hasWarnings ? "warning" : "success"
+      result.collectionErrors
+        ? `发现 ${result.totalAdded} 个更新，但有 ${result.collectionErrors} 个合集复查失败。`
+        : result.incomplete
+          ? `发现 ${result.totalAdded} 个更新，但扫描到 ${MAX_SCAN_PAGES} 页仍有基线未找到。`
+          : `检查完成，发现 ${result.totalAdded} 个新章节。`,
+      result.hasWarnings ? "warning" : "success"
     );
   } catch (error) {
     panelTaskCompleted = false;
@@ -2018,9 +1676,18 @@ async function downloadRecords(recordKeys) {
           });
         }
         const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
-        const replacement = activeRecord.replacement;
-        const replacementRootHandle = replacement?.source === "library" ? libraryHandle
-          : replacement?.source === "save" ? directoryHandle : null;
+        const expectedReplacement = activeRecord.replacement;
+        const replacementRootHandle = expectedReplacement?.source === "library" ? libraryHandle
+          : expectedReplacement?.source === "save" ? directoryHandle : null;
+        let replacement = null;
+        // 从真实目录重新核对唯一旧档，缓存中的候选不能用来授权删除。
+        if (expectedReplacement && replacementRootHandle) {
+          const index = await scanLocalArchiveIndex(replacementRootHandle, [activeRecord.comicName], expectedReplacement.source);
+          const live = findUncensoredReplacement(index, activeRecord.comicName, activeRecord.title);
+          if (live?.relativePath === expectedReplacement.relativePath && live.size === expectedReplacement.size &&
+              live.lastModified === expectedReplacement.lastModified) replacement = live;
+        }
+        await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
         const written = await writeZipReplacingArchive({
           rootHandle: directoryHandle,
           replacement,
@@ -2032,9 +1699,12 @@ async function downloadRecords(recordKeys) {
           onProgress: ({ written: bytes, total }) =>
             setDownloadProgress(index, selected.length, activeRecord.title, bytes, total)
         });
+        await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
         const replacementCleanupError = written.replacementCleanupError
           ? `旧版 ${replacement.relativePath} 未删除：${readableError(written.replacementCleanupError)}`
-          : null;
+          : expectedReplacement && !replacement
+            ? `旧版 ${expectedReplacement.relativePath} 未删除：本地文件与检查结果不一致。`
+            : null;
         const finishedAt = new Date().toISOString();
         const downloadedPatch = {
           downloadPageUrl: nextDownloadPageUrl,
@@ -2046,7 +1716,7 @@ async function downloadRecords(recordKeys) {
           localFilePresent: true,
           localFilePath: written.relativePath,
           replacedFilePath: replacement?.relativePath || activeRecord.replacedFilePath || null,
-          replacement: replacementCleanupError ? replacement : null,
+          replacement: replacementCleanupError ? expectedReplacement : null,
           replacementCleanupError
         };
         await commitState((latest) => {

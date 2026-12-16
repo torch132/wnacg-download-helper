@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { createMockLocks } from "./helpers/mock-locks.mjs";
+import { SimpleDOMParser } from "./helpers/simple-dom-parser.mjs";
+import { SESSION_INDEX_KEY, serializeArchiveIndex, withScanLock } from "../session-scan.js";
 
 function deferred() {
   let resolve;
@@ -27,6 +31,9 @@ function collectionDownloadPage({ sourceAid, items, total = items.length, limit 
 
 function createEnvironment({
   localState,
+  initialSummary,
+  scanFetch,
+  readSnapshot,
   initialSession = {},
   sessionDelayMs = 0,
   runtimeId = "test-ext-id",
@@ -40,6 +47,7 @@ function createEnvironment({
   sidePanelOpenError = null
 } = {}) {
   let local = {
+    wnacgDirSummaryV1: initialSummary,
     wnacgStateV1: localState || {
       version: 1,
       watches: [],
@@ -66,6 +74,10 @@ function createEnvironment({
   const downloadOptions = [];
   const fetchUrls = [];
   const sidePanelCalls = [];
+  const scanProgress = [];
+  const offscreenCalls = [];
+  let offscreenListener;
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { locks: createMockLocks() } });
   const alarms = [];
   let libraryPermissionQueries = 0;
 
@@ -119,6 +131,7 @@ function createEnvironment({
         get: async () => structuredClone(local),
         set: async (value) => {
           local = { ...local, ...structuredClone(value) };
+          if (value.wnacgDirSummaryV1) scanProgress.push(value.wnacgDirSummaryV1);
         }
       },
       session: {
@@ -149,13 +162,37 @@ function createEnvironment({
       getURL(path = "") {
         return `chrome-extension://${runtimeId}/${String(path).replace(/^\/+/, "")}`;
       },
+      async getContexts() { return offscreenListener ? [{}] : []; },
       async sendMessage(message) {
+        if (message.type === "WNACG_PARSE_SCAN_ALBUMS") {
+          return new Promise((respond) => offscreenListener(message, { id: runtimeId }, respond));
+        }
         sidePanelEventLog.push(`runtime.sendMessage:${message?.type || ""}`);
         runtimeMessages.push(structuredClone(message));
       },
       onMessage: {
         addListener(listener) {
           messageListener = listener;
+        }
+      }
+    },
+    scripting: { async executeScript({ target }) { return [{ result: readSnapshot?.(target.tabId) }]; } },
+    offscreen: {
+      Reason: { DOM_PARSER: "DOM_PARSER" },
+      async createDocument(options) {
+        offscreenCalls.push(options);
+        const runtime = chrome.runtime;
+        const register = runtime.onMessage.addListener;
+        runtime.onMessage.addListener = (listener) => { offscreenListener = listener; };
+        globalThis.DOMParser = class {
+          parseFromString(html) {
+            return { querySelector: () => ({ content: new SimpleDOMParser().parseFromString(html) }) };
+          }
+        };
+        try {
+          await import(new URL(`../offscreen.js?test=${crypto.randomUUID()}`, import.meta.url));
+        } finally {
+          runtime.onMessage.addListener = register;
         }
       }
     },
@@ -242,8 +279,9 @@ function createEnvironment({
     }
   };
 
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, options) => {
     fetchUrls.push(String(url));
+    if (scanFetch) return scanFetch(String(url), options);
     const aid = String(url).match(/(\d+)(?:\.html|\.zip)$/u)?.[1] || "0";
     if (String(url).includes("act=chapters")) {
       const page = Number(new URL(String(url)).searchParams.get("page"));
@@ -279,6 +317,11 @@ function createEnvironment({
     sidePanelOpenCalls,
     sidePanelEventLog,
     sidePanelCalls,
+    offscreenCalls,
+    scanProgress,
+    scanMessage(type = "WNACG_BACKGROUND_SCAN", sender = { tab: { id: 77, url: "https://www.wnacg.com/albums-index.html" } }) {
+      return new Promise((respond) => assert.equal(messageListener({ type }, sender, respond), true));
+    },
     alarms,
     removedFiles,
     get determiningFilenameListener() {
@@ -1665,4 +1708,93 @@ test("WNACG_OPEN_SIDE_PANEL 严格校验来源、在任何 await 前同步调用
   assert.equal(failed.ok, false);
   assert.match(failed.error, /user gesture/i);
   assert.equal(failEnv.session.wnacgSidePanelIntent, undefined, "展开失败后应清理待消费的 session intent");
+});
+
+const scanWatch = { id: "watch", prefix: "后台漫画", enabled: true, baselineAid: "100", baselineKind: "series" };
+const scanSession = () => ({
+  [SESSION_INDEX_KEY]: serializeArchiveIndex(new Map([[scanWatch.prefix, []]]), {
+    libraryName: "漫画库", directoryRevision: "initial"
+  })
+});
+const scanPage = (...ids) => ids.map((id) =>
+  `<li class="gallary_item"><div class="title"><a href="/photos-index-aid-${id}.html">后台漫画 ${id}話</a></div></li>`
+).join("");
+
+test("后台检查跨 Worker 重载复用会话索引，每轮请求新页面并实时更新进度，侧栏打开零次", async () => {
+  let aid = 101;
+  const snapshotTabs = [];
+  const env = createEnvironment({
+    localState: { watches: [scanWatch] }, initialSession: scanSession(),
+    readSnapshot(tabId) { snapshotTabs.push(tabId); return null; },
+    scanFetch: async (url, options) => {
+      assert.match(url, /albums-index-cate-20/);
+      assert.equal(options.cache, "no-store");
+      assert.equal(options.credentials, "include");
+      return new Response(scanPage(aid, aid - 1));
+    }
+  });
+  await importBackground("scan-first");
+  assert.equal((await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS")).sessionIndexReady, true);
+  assert.equal((await env.scanMessage()).totalAdded, 1);
+  aid = 102;
+  await importBackground("scan-worker-reload");
+  assert.equal((await env.scanMessage()).totalAdded, 1);
+  assert.deepEqual(env.local.wnacgStateV1.updates.map(({ aid }) => aid), ["101", "102"]);
+  assert.equal(env.local.wnacgStateV1.watches[0].baselineAid, "102");
+  assert.equal(env.fetchUrls.length, 2);
+  assert.deepEqual(snapshotTabs, [77, 77]);
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+  assert.deepEqual(env.offscreenCalls.map(({ reasons }) => reasons), [["DOM_PARSER"]]);
+  assert.ok(env.scanProgress.some(({ busy, progress }) => busy && progress.current === 1));
+  assert.equal(env.local.wnacgDirSummaryV1.busy, false);
+});
+
+test("后台检查拒绝外部来源，缺索引及新增未覆盖关注时明确回退", async () => {
+  for (const initialSession of [{}, scanSession()]) {
+    const env = createEnvironment({
+      localState: { watches: [scanWatch, { ...scanWatch, id: "new", prefix: "新关注" }] },
+      initialSession
+    });
+    await importBackground("scan-missing");
+    assert.equal((await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS")).sessionIndexReady, false);
+    assert.equal((await env.scanMessage()).state, "session_index_missing");
+    assert.equal((await env.scanMessage("WNACG_BACKGROUND_SCAN", { tab: { url: "https://evil.example/" } })).ok, false);
+    assert.deepEqual(env.sidePanelOpenCalls, []);
+    assert.deepEqual(env.fetchUrls, []);
+  }
+});
+
+test("扫描锁拒绝后台连点与侧栏并发，网络失败后释放锁且基线和候选均未提交", async () => {
+  const start = deferred();
+  const resume = deferred();
+  const env = createEnvironment({
+    localState: { watches: [scanWatch] }, initialSession: scanSession(),
+    initialSummary: { busy: true, panelScan: true, panelBusy: true },
+    scanFetch: async (url) => {
+      if (url.includes("page-2")) {
+        start.resolve();
+        await resume.promise;
+        return new Response("请求失败", { status: 503 });
+      }
+      return new Response(scanPage(101));
+    }
+  });
+  await importBackground("scan-lock");
+  assert.equal((await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS")).sessionIndexReady, true);
+  assert.equal(env.local.wnacgDirSummaryV1.busy, false, "状态查询清理已中断扫描");
+  const running = env.scanMessage();
+  await start.promise;
+  assert.equal((await env.scanMessage()).state, "scan_busy");
+  assert.equal((await withScanLock(() => assert.fail("侧栏不能取得同一把锁"))).state, "scan_busy");
+  assert.equal((await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS")).sessionIndexReady, true);
+  assert.equal(env.local.wnacgDirSummaryV1.busy, true);
+  resume.resolve();
+  assert.equal((await running).state, "error");
+  assert.equal(env.local.wnacgStateV1.watches[0].baselineAid, "100");
+  assert.equal(env.local.wnacgStateV1.lastScanAt, undefined);
+  assert.deepEqual(env.local.wnacgStateV1.updates || [], []);
+  assert.equal(env.local.wnacgDirSummaryV1.busy, false);
+  assert.match(env.local.wnacgDirSummaryV1.backgroundScan.error, /503/);
+  await setImmediate();
+  assert.equal(await withScanLock(() => "已释放"), "已释放");
 });

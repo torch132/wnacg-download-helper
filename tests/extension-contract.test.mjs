@@ -16,6 +16,7 @@ test("manifest 使用 Side Panel 常驻管理界面", async () => {
     "downloads",
     "sidePanel",
     "alarms",
+    "offscreen",
   ]);
   assert.deepEqual(manifest.host_permissions, [
     "https://www.wnacg.com/*",
@@ -65,35 +66,32 @@ test("扩展图标使用有效的 wnACG favicon PNG 尺寸", async () => {
 test("侧栏从当前活动 wnACG 列表页提取可见章节", async () => {
   const app = await read("app.js");
   assert.match(app, /chrome\.tabs\.query\(\{ active: true, currentWindow: true \}\)/);
-  assert.match(app, /chrome\.scripting\.executeScript/);
-  assert.match(app, /document\.querySelectorAll\("\.gallary_item"\)/);
-  assert.match(app, /importCurrentPageMatches/);
-  assert.match(app, /expandMatchedCollections/);
-  assert.match(app, /resolveDownloadItemsManifest/);
+  const scan = await read("update-scan.js");
+  assert.match(scan, /chrome\.scripting\.executeScript/);
+  assert.match(scan, /document\.querySelectorAll\("\.gallary_item"\)/);
+  assert.match(app, /collectCurrentPageMatches/);
+  assert.match(scan, /expandMatchedCollections/);
+  assert.match(scan, /resolveDownloadItemsManifest/);
   assert.match(app, /async function refreshCurrentPageSnapshot\(\)/);
   assert.doesNotMatch(app, /请保持弹窗打开/);
 });
 
 test("下载页请求携带 wnACG 会话凭据，避免伪 404", async () => {
-  const [app, background] = await Promise.all([read("app.js"), read("background.js")]);
-  const appFetchStart = app.indexOf("async function fetchText(url)");
-  const backgroundFetchStart = background.indexOf("async function fetchText(url)");
-  const appFetchText = app.slice(appFetchStart, app.indexOf("async function resolveDownloadItems", appFetchStart));
-  const backgroundFetchText = background.slice(backgroundFetchStart, background.indexOf("async function resolveDownloadItems", backgroundFetchStart));
-  assert.match(appFetchText, /credentials:\s*"include"/);
-  assert.match(backgroundFetchText, /credentials:\s*"include"/);
-  assert.doesNotMatch(appFetchText, /credentials:\s*"omit"/);
-  assert.doesNotMatch(backgroundFetchText, /credentials:\s*"omit"/);
+  const scan = await read("update-scan.js");
+  const fetchStart = scan.indexOf("async function fetchText(url)");
+  const fetchBody = scan.slice(fetchStart, scan.indexOf("async function resolveDownloadManifest", fetchStart));
+  assert.match(fetchBody, /credentials:\s*"include"/);
+  assert.match(fetchBody, /cache:\s*"no-store"/);
 });
 
 test("标签系列页跨页导入且最多扫描 15 页", async () => {
-  const app = await read("app.js");
-  assert.match(app, /const MAX_TAG_SCAN_PAGES = 15;/);
-  assert.match(app, /buildTagPageScanPlan\(/);
-  assert.match(app, /async function importCurrentTagPages/);
-  assert.match(app, /seenPageSignatures\.has\(signature\)/);
-  assert.match(app, /error instanceof WnacgParseError/);
-  assert.match(app, /await importCurrentTagPages\(\[watch\], \{[^}]*includeCurrentPage: true/);
+  const [app, scan] = await Promise.all([read("app.js"), read("update-scan.js")]);
+  assert.match(scan, /const MAX_TAG_SCAN_PAGES = 15;/);
+  assert.match(scan, /buildTagPageScanPlan\(/);
+  assert.match(scan, /async function collectCurrentPageMatches/);
+  assert.match(scan, /seenPageSignatures\.has\(signature\)/);
+  assert.match(scan, /error instanceof WnacgParseError/);
+  assert.match(app, /await collectCurrentPageMatches\(currentPageSnapshot, \[watch\], \{[^}]*includeCurrentPage: true/);
 });
 
 test("侧栏使用全宽全高响应式布局，不依赖新标签页", async () => {
@@ -150,7 +148,7 @@ test("侧栏以本地 ZIP 核对待下载项，原始进度只做显示折叠", 
 
 test("新增关注导入当前页面，下载选中不重复查重", async () => {
   const app = await read("app.js");
-  assert.match(app, /importCurrentTagPages\(\[watch\], \{[^}]*includeCurrentPage: true/);
+  assert.match(app, /collectCurrentPageMatches\(currentPageSnapshot, \[watch\], \{[^}]*includeCurrentPage: true/);
   const downloadStart = app.indexOf("async function downloadSelected()");
   const downloadEnd = app.indexOf("\nfunction updateKey", downloadStart);
   const downloadBody = app.slice(downloadStart, downloadEnd);
@@ -162,7 +160,7 @@ test("新增关注导入当前页面，下载选中不重复查重", async () =>
 test("无修正版替换仅由侧栏触发，并在删除失败时显示警告", async () => {
   const [app, background] = await Promise.all([read("app.js"), read("background.js")]);
   assert.match(app, /findLocalReplacement: localReplacementFor/g);
-  assert.match(app, /filterAlbumsAfterBaselines\(expandedAlbums, watches, hasLocalReplacement\)/);
+  assert.match(await read("update-scan.js"), /filterAlbumsAfterBaselines\(expandedAlbums, watches, hasLocalReplacement\)/);
   assert.match(app, /ensureLibraryWritePermission\(libraryHandle, true\)/);
   assert.match(app, /writeZipReplacingArchive\(\{/);
   assert.match(app, /record\.replacementCleanupError/);
@@ -229,7 +227,7 @@ test("列表页下载图标注入日期区域并通过后台保存到漫画目�
   assert.match(css, /\.wnacg-helper-title-token\.is-dl\s*\{[^}]*#a8e6cf;[^}]*#24483d;/s);
   assert.match(css, /\.wnacg-helper-title-token\.is-uncensored\s*\{[^}]*#6a9cbb;/s);
   assert.match(css, /vertical-align:\s*middle/);
-  assert.match(background, /resolveDownloadItemsManifest/);
+  assert.match(background, /resolveDownloadManifest/);
   assert.match(core, /parseDownloadItemsText/);
   assert.match(core, /parseDownloadTitleText/);
   assert.match(core, /parseCollectionChapterPage/);
@@ -319,7 +317,7 @@ test("下载主按钮已置顶至更新队列上方，页面浮窗通过原生 S
   assert.match(panelIntent, /wnacgSidePanelIntent/);
   assert.match(background, /chrome\.sidePanel\.open\(/);
 
-  assert.match(app, /wnacgDirSummaryV1/);
+  assert.match(await read("session-scan.js"), /wnacgDirSummaryV1/);
   assert.match(app, /receivePanelIntents/);
 
   // 零残留验证：所有运行时文件中不得再出现独立弹窗旧代码

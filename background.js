@@ -1,14 +1,19 @@
 import {
+  WnacgParseError,
   deriveComicName,
   findLongestPrefixMatch,
   isAllowedDownloadUrl,
   isSameChapterAcrossCollections,
-  resolveDownloadItemsManifest,
   sanitizeFileName,
   truncateUtf8
 } from "./core.js";
 import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
+import { resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
+import {
+  DIR_SUMMARY_KEY, EMPTY_PROGRESS, invalidateSessionArchive, readSessionArchive,
+  restoreArchiveIndex, setBackgroundScan, updateDirSummary, withCurrentSessionArchive, withScanLock
+} from "./session-scan.js";
 
 const QUICK_DOWNLOAD = "WNACG_QUICK_DOWNLOAD";
 const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
@@ -26,7 +31,6 @@ const ALLOWED_SIDE_PANEL_INTENTS = new Set([
   "add-watch",
   "manage"
 ]);
-const REQUEST_TIMEOUT_MS = 20_000;
 const FILENAME_SUGGEST_TIMEOUT_MS = 3_000;
 const COLLECTION_CHAPTER_INTERVAL_MS = 1_000;
 const COLLECTION_ALARM_PREFIX = "wnacg-collection:";
@@ -109,35 +113,6 @@ function validateRequest(message, sender) {
   if (!/^\d{1,12}$/u.test(aid)) throw new Error("漫画 aid 无效。");
   if (!title || title.length > 500) throw new Error("漫画标题无效。");
   return { aid, title, isCollection: message?.isCollection === true };
-}
-
-async function fetchText(url) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const response = await fetch(url, {
-      cache: "no-store",
-      // wnACG 会根据当前浏览器会话返回下载页；省略 Cookie 时会伪装成 404。
-      credentials: "include",
-      signal: controller.signal
-    });
-    if (!response.ok) throw new Error(`下载页请求失败（HTTP ${response.status}）。`);
-    return await response.text();
-  } catch (error) {
-    if (error?.name === "AbortError") throw new Error("下载页请求超时。");
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function resolveDownloadItems({ aid, title, isCollection }) {
-  return resolveDownloadItemsManifest({
-    aid,
-    title,
-    isCollection,
-    fetchText
-  });
 }
 
 async function readActiveDownloads() {
@@ -602,7 +577,7 @@ async function startQuickDownload(request, flight) {
     for (const tabId of flight.tabIds) await subscribeCollectionBatch(currentRecords, tabId);
     return { ok: true, state: "downloading", message: "该合集正在逐话下载。" };
   }
-  const manifest = await resolveDownloadItems(request);
+  const manifest = await resolveDownloadManifest(request);
   const initialState = await loadAppState();
   const comicName = comicNameFor(
     request.title,
@@ -865,6 +840,10 @@ async function finalizeDownload(downloadId, stateName, errorCode = null) {
     }
   }
 
+  if (completed) {
+    // Chrome 下载目录可能就是漫画库。没有句柄可核验时，标记对应会话索引待刷新。
+    await invalidateSessionArchive("扩展已新增本地 ZIP，请在侧栏刷新。", metadata.comicName).catch(console.warn);
+  }
   const actualFilePath = downloadItem?.filename || null;
   const finalizedAt = new Date().toISOString();
   const latestState = await mutateAppState((state) => {
@@ -1157,6 +1136,74 @@ function handleOpenSidePanel(message, sender) {
   });
 }
 
+async function parseScanAlbums(html, { baseUrl }) {
+  const path = "offscreen.html";
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [chrome.runtime.getURL(path)]
+  });
+  if (!contexts.length) {
+    await chrome.offscreen.createDocument({
+      url: path, reasons: [chrome.offscreen.Reason.DOM_PARSER],
+      justification: "使用 DOMParser 从已取得的站点 HTML 提取漫画列表。"
+    });
+  }
+  const result = await chrome.runtime.sendMessage({ type: "WNACG_PARSE_SCAN_ALBUMS", html, baseUrl });
+  if (!result || result.error) throw new WnacgParseError(result?.error || "离屏解析未返回结果。");
+  return result.albums;
+}
+
+async function getSessionScanStatus(_message, sender) {
+  if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的状态请求。");
+  // 有锁却仍显示 busy 代表持锁页面或 Worker 已经中断。
+  await withScanLock(async () => {
+    const stored = (await chrome.storage.local.get(DIR_SUMMARY_KEY))[DIR_SUMMARY_KEY];
+    if (!stored?.backgroundScan?.busy && !stored?.panelScan) return;
+    await updateDirSummary((summary) => ({
+      panelScan: false,
+      ...(summary.panelScan ? { panelBusy: false, panelBusyText: "", panelProgress: EMPTY_PROGRESS } : {}),
+      backgroundScan: { busy: false, error: "上次检查已中断，请重新检查。" },
+      busy: !summary.panelScan && Boolean(summary.panelBusy),
+      busyText: summary.panelScan ? "" : summary.panelBusyText || "",
+      progress: summary.panelScan ? EMPTY_PROGRESS : summary.panelProgress || EMPTY_PROGRESS
+    }));
+  });
+  const [state, { snapshot, directoryRevision }] = await Promise.all([loadAppState(), readSessionArchive()]);
+  const ready = Boolean(restoreArchiveIndex(snapshot, directoryRevision, state.watches));
+  return {
+    ok: true,
+    sessionIndexReady: ready,
+    sessionIndexBuiltAt: ready ? snapshot.builtAt : null,
+    sessionCoveredPrefixes: ready ? snapshot.coveredPrefixes : [],
+    sessionArchiveCount: ready ? snapshot.archiveCount : 0
+  };
+}
+
+async function handleBackgroundScan(_message, sender) {
+  if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的检查请求。");
+  return withScanLock(async () => {
+    const [state, { snapshot, directoryRevision }] = await Promise.all([loadAppState(), readSessionArchive()]);
+    const watches = state.watches.filter((watch) => watch.enabled);
+    if (!watches.length) return { ok: false, state: "no_enabled_watches", message: "请先添加并启用至少一个关注项。" };
+    const archiveIndex = restoreArchiveIndex(snapshot, directoryRevision, watches);
+    if (!archiveIndex) return { ok: false, state: "session_index_missing" };
+    let reason = "";
+    try {
+      await setBackgroundScan(true, { progress: { ...EMPTY_PROGRESS, label: "正在后台检查更新…" } });
+      const result = await runUpdateScan({
+        watches, sourceTabId: sender.tab?.id, archiveIndex, parseAlbums: parseScanAlbums,
+        report: (current, total, label) => setBackgroundScan(true, { progress: { current, total, label } }),
+        commit: (mutator) => withCurrentSessionArchive(snapshot, () => updateAppState(mutator))
+      });
+      return { ok: true, totalAdded: result.totalAdded, incomplete: result.incomplete, collectionErrors: result.collectionErrors };
+    } catch (error) {
+      reason = readableDownloadException(error);
+      return { ok: false, state: "error", message: reason };
+    } finally {
+      await setBackgroundScan(false, { error: reason });
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handler = message?.type === QUICK_DOWNLOAD
     ? handleQuickDownload
@@ -1164,7 +1211,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       ? quickDownloadStates
       : message?.type === OPEN_SIDE_PANEL
         ? handleOpenSidePanel
-        : null;
+        : message?.type === "WNACG_BACKGROUND_SCAN" ? handleBackgroundScan
+          : message?.type === "WNACG_GET_SESSION_SCAN_STATUS" ? getSessionScanStatus : null;
   if (!handler) return false;
   const respondError = (error) => {
     const reason = readableDownloadException(error);
