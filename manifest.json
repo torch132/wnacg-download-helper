@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "wnACG 更新助手",
-  "version": "1.5.20",
-  "description": "手动检测 wnACG 韩漫汉化栏目更新，并保存到用户授权的目录。",
+  "version": "1.5.21",
+  "description": "手动检查 wnACG 漫画更新，通过浮窗或侧栏批量下载。",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "activeTab", "scripting", "downloads", "sidePanel", "alarms", "offscreen"],
   "host_permissions": [

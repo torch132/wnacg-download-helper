@@ -612,7 +612,8 @@ test("浮窗基于当前已启用关注检查覆盖，显式磁盘刷新使用�
   const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
   assert.match(shadow.querySelector(".fp-dir-hint").textContent, /超出索引覆盖范围/);
   shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
-  assert.equal(env.sentMessages.at(-1).intent, "scan");
+  assert.equal(env.sentMessages.at(-1).type, "WNACG_GET_SESSION_SCAN_STATUS");
+  assert.match(env.document.getElementById("wnacg-helper-toast-region").textContent, /侧栏刷新本地磁盘/);
   const [, refresh] = shadow.querySelector(".fp-dir-actions").querySelectorAll("button");
   refresh.dispatchEvent({ type: "click", isTrusted: true });
   assert.equal(env.sentMessages.at(-1).intent, "refresh-index");
@@ -620,4 +621,80 @@ test("浮窗基于当前已启用关注检查覆盖，显式磁盘刷新使用�
   shadow.querySelector(".fp-header-check").dispatchEvent({ type: "click", isTrusted: true });
   assert.equal(env.sentMessages.at(-1).type, "WNACG_BACKGROUND_SCAN");
   await env.flush();
+});
+
+test("浮窗点击选中下载、失败重试、添加关注和 Check 均不派发侧栏消息", async () => {
+  const updates = [
+    { aid: "101", comicName: "样本漫画", title: "样本漫画 1話", status: "pending", selected: true },
+    { aid: "102", comicName: "样本漫画", title: "样本漫画 2話", status: "failed", selected: false }
+  ];
+  let finish;
+  const env = createContentEnv({
+    initialState: { updates }, initialFloatingUi: { openSections: ["updates", "watches"] }, sessionStatus: statusReady,
+    sendMessageImpl: ({ type }) => type === "WNACG_FLOATING_BATCH_DOWNLOAD"
+      ? new Promise((resolve) => { finish = resolve; })
+      : Promise.resolve({ ok: true, totalAdded: 1, sessionIndexNeedsRefresh: false })
+  });
+  await env.load();
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  const button = (label) => shadow.querySelectorAll("button").find((item) => item.textContent === label);
+  const click = (node, isTrusted = true) => node.dispatchEvent({ type: "click", isTrusted });
+  const toast = () => env.document.getElementById("wnacg-helper-toast-region").textContent;
+  assert.match(shadow.querySelector(".fp-dock-dir").textContent, /Chrome 默认下载目录/);
+  click(button("下载选中项 (1)"), false);
+  assert.equal(env.sentMessages.length, 1);
+  click(button("下载选中项 (1)"));
+  assert.deepEqual(structuredClone(env.sentMessages.at(-1)), {
+    type: "WNACG_FLOATING_BATCH_DOWNLOAD", recordKeys: ["album:101"], mode: "selected"
+  });
+  assert.equal(button("重试 1").disabled, true);
+  await env.updateDirSummary({ busy: true, backgroundScan: { kind: "download" },
+    progress: { current: 1, total: 2, label: "正在下载 1/2 · 样本漫画 1話" } });
+  assert.equal(shadow.querySelector(".fp-updates-dock").querySelector(".fp-progress-bar").style.width, "50%");
+  await env.updateDirSummary({ busy: false });
+  finish({ ok: true, succeeded: 1, failed: 0, skipped: 0, hasReplacementNotice: true });
+  await env.flush();
+  assert.match(toast(), /成功 1 项，失败 0 项.*未自动删除旧版 ZIP/);
+
+  click(button("重试 1"));
+  assert.deepEqual(structuredClone(env.sentMessages.at(-1)), {
+    type: "WNACG_FLOATING_BATCH_DOWNLOAD", recordKeys: ["album:102"], mode: "retry"
+  });
+  finish({ ok: true, succeeded: 0, failed: 1, skipped: 0 });
+  await env.flush();
+  assert.match(toast(), /成功 0 项，失败 1 项/);
+
+  const input = () => shadow.querySelector(".fp-input");
+  input().value = " 样本漫画 ";
+  shadow.querySelector(".fp-watch-form").dispatchEvent({ type: "submit", isTrusted: true });
+  assert.deepEqual(env.sentMessages.at(-1), { type: "WNACG_BACKGROUND_ADD_WATCH", prefix: "样本漫画" });
+  await env.updateState({ watches: [enabledWatch], updates });
+  assert.equal(input().value, "");
+  assert.match(shadow.querySelector(".fp-watch-name").textContent, /样本漫画/);
+  assert.match(toast(), /已添加关注“样本漫画”/);
+  click(shadow.querySelector(".fp-header-check"));
+  await env.flush();
+  assert.equal(env.sentMessages.at(-1).type, "WNACG_BACKGROUND_SCAN");
+  assert.equal(env.sentMessages.filter(({ type }) => type === "WNACG_OPEN_SIDE_PANEL").length, 0);
+});
+
+test("浮窗添加未核盘关注提示主动刷新，失败时保留输入", async () => {
+  let attempt = 0;
+  const env = createContentEnv({ sessionStatus: statusReady, initialFloatingUi: { openSections: ["watches"] },
+    sendMessageImpl: async () => ++attempt === 1 ? { ok: false, message: "该标题前缀已在关注列表中。" }
+      : { ok: true, totalAdded: 0, sessionIndexNeedsRefresh: true }
+  });
+  await env.load();
+  const shadow = env.document.getElementById("wnacg-helper-floating-root").shadowRoot;
+  const input = () => shadow.querySelector(".fp-input");
+  const submit = () => shadow.querySelector(".fp-watch-form").dispatchEvent({ type: "submit", isTrusted: true });
+  input().value = "新关注";
+  submit();
+  await env.flush();
+  assert.equal(input().value, "新关注");
+  submit();
+  await env.flush();
+  assert.equal(input().value, "");
+  assert.match(env.document.getElementById("wnacg-helper-toast-region").textContent, /新关注尚未核盘.*侧栏刷新本地磁盘/);
+  assert.equal(env.sentMessages.filter(({ type }) => type === "WNACG_OPEN_SIDE_PANEL").length, 0);
 });

@@ -4,6 +4,8 @@
   const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
   const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
   const BACKGROUND_SCAN = "WNACG_BACKGROUND_SCAN";
+  const FLOATING_BATCH_DOWNLOAD = "WNACG_FLOATING_BATCH_DOWNLOAD";
+  const BACKGROUND_ADD_WATCH = "WNACG_BACKGROUND_ADD_WATCH";
   const GET_SESSION_SCAN_STATUS = "WNACG_GET_SESSION_SCAN_STATUS";
   const STORAGE_KEY = "wnacgStateV1";
   const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
@@ -12,6 +14,7 @@
   const FLOATING_ROOT_ID = "wnacg-helper-floating-root";
   const BUTTON_CLASS = "wnacg-helper-download";
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const REFRESH_COVERAGE_HINT = "当前关注超出索引覆盖范围，请先点击「侧栏刷新本地磁盘」。";
 
   function albumInfo(item) {
     const titleLink = item.querySelector(
@@ -1763,12 +1766,12 @@
    * 借助真实用户点击手势通知后台同步调用 chrome.sidePanel.open() 展开原生侧栏；
    * 若展开失败，给出非阻塞指引而不静默失败。
    */
-  async function fpOpenSidePanel(intent = "manage", prefix = "") {
+  async function fpOpenSidePanel(intent = "manage") {
     try {
       const response = await chrome.runtime.sendMessage({
         type: OPEN_SIDE_PANEL,
         intent,
-        prefix
+        prefix: ""
       });
       if (!response?.ok) {
         throw new Error(response?.error || response?.message || "无法自动展开侧栏。");
@@ -1796,7 +1799,7 @@
     let dirSummary = null;
     let sessionStatus = null;
     let sessionSummaryRevision = 0;
-    let backgroundCheckPending = false;
+    let pendingTask = "";
     let uiState = fpNormalizeUi();
     const expandedGroups = new Set();
     let currentGroups = new Map();
@@ -1814,12 +1817,54 @@
       ));
     }
 
+    function isTaskBusy() {
+      return Boolean(dirSummary?.busy || pendingTask);
+    }
+
+    async function submitBackgroundTask(message, label, onSuccess) {
+      if (isTaskBusy()) return;
+      pendingTask = label;
+      render();
+      try {
+        const result = await chrome.runtime.sendMessage(message);
+        if (result?.state === "scan_busy") showToast("已有任务进行中，请稍后重试。", "info");
+        else if (!result?.ok) showToast(result?.message || "操作失败，请重试。", "error");
+        else onSuccess(result);
+      } catch {
+        showToast("后台操作已中断，请核对进度后重试。", "error");
+        void syncSessionStatus();
+      } finally {
+        pendingTask = "";
+        render();
+      }
+    }
+
+    function downloadBatch(records, mode) {
+      // 投影键可能指向仍为待处理的合集条目，重试时只提交确实失败的同版本原记录键。
+      const recordKeys = records.map((record) => {
+        if (mode === "selected") return fpRecordKey(record);
+        const failed = appState.updates.find((item) => item.status === "failed" && fpSameVersionEquivalent(item, record));
+        return failed ? fpRecordKey(failed) : null;
+      }).filter(Boolean);
+      if (!recordKeys.length) return;
+      void submitBackgroundTask({ type: FLOATING_BATCH_DOWNLOAD, recordKeys, mode }, "正在准备下载…", (result) => {
+        let message = `下载完成：成功 ${result.succeeded} 项，失败 ${result.failed} 项`;
+        if (result.skipped) message += `，跳过 ${result.skipped} 项`;
+        message += "。";
+        if (result.hasReplacementNotice) message += "已保存至 Chrome 默认下载目录，未自动删除旧版 ZIP。";
+        showToast(message, result.failed ? "error" : "success");
+      });
+    }
+
     async function checkInBackground() {
-      backgroundCheckPending = true;
+      pendingTask = "正在检查更新…";
       render();
       try {
         const result = await chrome.runtime.sendMessage({ type: BACKGROUND_SCAN });
-        if (result?.state === "session_index_missing") {
+        if (result?.state === "session_index_uncovered") {
+          showToast(REFRESH_COVERAGE_HINT, "info");
+          void syncSessionStatus();
+        } else if (result?.state === "session_index_missing") {
           sessionSummaryRevision += 1;
           sessionStatus = { sessionIndexReady: false, sessionIndexError: "本地 ZIP 索引已失效，点 Check 在侧栏刷新。" };
           showToast("本地 ZIP 索引已失效。再次点击 Check，在侧栏读取漫画库后继续。", "info");
@@ -1837,7 +1882,7 @@
         // Worker 中断不会运行 finally。重新查询可清理已无持锁者的忙碌状态。
         void syncSessionStatus();
       } finally {
-        backgroundCheckPending = false;
+        pendingTask = "";
         render();
       }
     }
@@ -1985,7 +2030,7 @@
       const checkbox = fpEl("input", "fp-checkbox");
       checkbox.type = "checkbox";
       checkbox.checked = Boolean(record.selected);
-      checkbox.disabled = !selectable || Boolean(dirSummary?.busy);
+      checkbox.disabled = !selectable || isTaskBusy();
       checkbox.setAttribute("aria-label", `选择${record.title}`);
       checkbox.addEventListener("change", () => {
         const nextChecked = checkbox.checked;
@@ -2019,7 +2064,7 @@
       body.append(top, meta);
 
       if (record.replacement && record.status !== "downloaded") {
-        body.append(fpEl("div", "fp-note is-replace", `↻ 将替换：${record.replacement.relativePath}`));
+        body.append(fpEl("div", "fp-note is-replace", `↻ 已有旧版，浮窗下载保留旧 ZIP：${record.replacement.relativePath}`));
       }
       if (record.error) {
         body.append(fpEl("div", "fp-note is-error", `! ${record.error}`));
@@ -2037,7 +2082,7 @@
 
     function buildUpdatesPanel(visible, actionable, selected, failed) {
       const panel = fpEl("div", "fp-acc-panel");
-      const isBusy = Boolean(dirSummary?.busy);
+      const isBusy = isTaskBusy();
 
       // 顶部双行粘性操作栏（与 app.html 统一：主按钮置顶）
       const dock = fpEl("div", "fp-updates-dock");
@@ -2050,18 +2095,7 @@
       } else {
         counts.append(document.createTextNode(" · 0 失败"));
       }
-      const savePerm = dirSummary?.save?.permission || "missing";
-      const saveName = dirSummary?.save?.name || "";
-      const dirLine = fpEl("div", "fp-dock-dir");
-      const dirDot = fpEl(
-        "span",
-        `fp-dock-dir-dot ${savePerm === "granted" ? "is-online" : savePerm === "prompt" ? "is-warn" : savePerm === "denied" || savePerm === "unavailable" ? "is-error" : ""}`
-      );
-      const dirText = savePerm === "granted" && saveName
-        ? `写入 ${saveName} · 侧栏写盘`
-        : "保存目录待授权 · 侧栏写盘";
-      dirLine.append(dirDot, document.createTextNode(dirText));
-      summary.append(counts, dirLine);
+      summary.append(counts, fpEl("div", "fp-dock-dir", "Chrome 默认下载目录"));
 
       const dlBtn = fpEl("button", "fp-btn fp-btn-accent");
       dlBtn.type = "button";
@@ -2072,7 +2106,7 @@
       );
       dlBtn.addEventListener("click", (event) => {
         if (!event.isTrusted) return;
-        void fpOpenSidePanel("download");
+        downloadBatch(selected, "selected");
       });
       row1.append(summary, dlBtn);
 
@@ -2114,7 +2148,7 @@
       retryBtn.append(fpIcon("retry"), fpEl("span", "", failed.length > 0 ? `重试 ${failed.length}` : "重试"));
       retryBtn.addEventListener("click", (event) => {
         if (!event.isTrusted) return;
-        void fpOpenSidePanel("retry");
+        downloadBatch(failed, "retry");
       });
 
       const ignoreBtn = fpEl("button", `fp-btn ${confirmIgnorePending ? "fp-btn-danger-soft" : "fp-btn-ghost"}`);
@@ -2165,6 +2199,9 @@
       batchBtns.append(retryBtn, ignoreBtn);
       row2.append(selWrap, batchBtns);
       dock.append(row1, row2);
+      if (dirSummary?.busy && dirSummary.backgroundScan?.kind === "download") {
+        dock.append(buildTaskProgress());
+      }
       panel.append(dock);
 
       const groups = buildGroups(visible);
@@ -2242,28 +2279,35 @@
       input.maxLength = 180;
       input.placeholder = "输入完整漫画名前缀…";
       input.value = watchPrefixDraft;
+      input.disabled = isTaskBusy();
       input.addEventListener("input", () => {
         watchPrefixDraft = input.value;
       });
-      const submit = fpEl("button", "fp-btn fp-btn-accent", "添加 ↗");
+      const submit = fpEl("button", "fp-btn fp-btn-accent", "+ 添加关注");
       submit.type = "submit";
+      submit.disabled = input.disabled;
       form.addEventListener("submit", (event) => {
         event.preventDefault();
-        if (!event.isTrusted) return;
+        if (!event.isTrusted || isTaskBusy()) return;
         const prefix = input.value.trim();
         if (!prefix) {
           input.focus();
           return;
         }
-        watchPrefixDraft = "";
-        input.value = "";
-        void fpOpenSidePanel("add-watch", prefix);
+        watchPrefixDraft = input.value;
+        void submitBackgroundTask({ type: BACKGROUND_ADD_WATCH, prefix }, "正在建立关注基线…", (result) => {
+          watchPrefixDraft = "";
+          const coverage = !result.sessionIndexNeedsRefresh ? "" : sessionStatus?.sessionIndexReady
+            ? "新关注尚未核盘，请先点击「侧栏刷新本地磁盘」。"
+            : "新关注尚未核盘，点 Check 可在侧栏授权并建立索引。";
+          showToast(`已添加关注“${prefix}”，加入 ${result.totalAdded} 个待下载章节。${coverage}`, "success");
+        });
       });
       form.append(input, submit);
       panel.append(form);
 
       if (appState.watches.length === 0) {
-        panel.append(fpEl("div", "fp-empty", "暂无关注漫画，提交前缀后将在右侧侧栏完成查重与建基线。"));
+        panel.append(fpEl("div", "fp-empty", "暂无关注漫画。输入完整漫画名前缀即可添加。"));
         return panel;
       }
 
@@ -2274,6 +2318,7 @@
         const sw = fpEl("label", "fp-switch");
         const box = fpEl("input");
         box.type = "checkbox";
+        box.disabled = isTaskBusy();
         box.checked = Boolean(watch.enabled);
         box.setAttribute("aria-label", `${watch.enabled ? "停用" : "启用"}${watch.prefix}`);
         box.addEventListener("change", () => {
@@ -2306,6 +2351,7 @@
         const isConfirming = pendingDeleteWatchId === watch.id;
         const delBtn = fpEl("button", isConfirming ? "fp-btn fp-btn-danger-soft" : "fp-icon-btn");
         delBtn.type = "button";
+        delBtn.disabled = isTaskBusy();
         delBtn.title = isConfirming ? "再次点击确认删除" : "删除关注项";
         delBtn.setAttribute("aria-label", delBtn.title);
         if (isConfirming) {
@@ -2345,6 +2391,23 @@
       return panel;
     }
 
+    function buildTaskProgress() {
+      const prog = fpEl("div", "fp-dir-progress");
+      const cur = Number(dirSummary.progress?.current || 0);
+      const tot = Number(dirSummary.progress?.total || 0);
+      const pct = tot > 0 ? Math.max(0, Math.min(100, Math.round((cur / tot) * 100))) : 25;
+      const label = dirSummary.progress?.label || dirSummary.busyText || "正在处理任务…";
+      const track = fpEl("div", "fp-progress-track");
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-label", label);
+      if (tot > 0) track.setAttribute("aria-valuenow", String(pct));
+      const bar = fpEl("span", "fp-progress-bar");
+      bar.style.width = `${pct}%`;
+      track.append(bar);
+      prog.append(fpEl("div", "fp-dir-progress-text", label), track);
+      return prog;
+    }
+
     function buildDirsPanel() {
       const panel = fpEl("div", "fp-acc-panel");
       const well = fpEl("div", "fp-dir-well");
@@ -2370,7 +2433,7 @@
       const savePerm = dirSummary?.save?.permission || "missing";
       const saveName = dirSummary?.save?.name || "未选择目录";
       const saveLine = fpEl("div", "fp-dir-line");
-      saveLine.append(fpEl("span", "fp-dir-key", "保存目录"));
+      saveLine.append(fpEl("span", "fp-dir-key", "侧栏保存目录"));
       const saveVal = fpEl("span", "fp-dir-val");
       saveVal.append(
         fpEl("span", `fp-dock-dir-dot ${savePerm === "granted" ? "is-online" : savePerm === "prompt" ? "is-warn" : savePerm === "missing" ? "" : "is-error"}`),
@@ -2385,19 +2448,7 @@
       saveLine.append(saveVal);
       well.append(libLine, saveLine);
 
-      if (dirSummary?.busy) {
-        const prog = fpEl("div", "fp-dir-progress");
-        const cur = Number(dirSummary.progress?.current || 0);
-        const tot = Number(dirSummary.progress?.total || 0);
-        const pct = tot > 0 ? Math.max(0, Math.min(100, Math.round((cur / tot) * 100))) : 25;
-        prog.append(fpEl("div", "fp-dir-progress-text", dirSummary.progress?.label || dirSummary.busyText || "侧栏任务进行中…"));
-        const track = fpEl("div", "fp-progress-track");
-        const bar = fpEl("span", "fp-progress-bar");
-        bar.style.width = `${pct}%`;
-        track.append(bar);
-        prog.append(track);
-        well.append(prog);
-      }
+      if (dirSummary?.busy) well.append(buildTaskProgress());
 
       const actions = fpEl("div", "fp-dir-actions");
       const verifyBtn = fpEl("button", "fp-btn fp-btn-accent", "侧栏查重 / 授权目录");
@@ -2418,7 +2469,7 @@
         fpEl("div", "fp-dir-hint", canScanInBackground()
           ? `本会话已就绪 · ${sessionStatus.sessionArchiveCount || 0} 个 ZIP，点 Check 直接后台查更。`
           : sessionStatus?.sessionIndexError || (sessionStatus?.sessionIndexReady
-            ? "当前关注超出索引覆盖范围，点 Check 在侧栏更新索引。"
+            ? REFRESH_COVERAGE_HINT
             : "本会话尚未建立 ZIP 索引，点 Check 在侧栏授权读取后自动检查。"))
       );
       panel.append(well);
@@ -2475,8 +2526,8 @@
     }
 
     function render() {
-      const isBusy = Boolean(dirSummary?.busy || backgroundCheckPending);
-      const progressLabel = dirSummary?.progress?.label || dirSummary?.busyText || "正在检查更新…";
+      const isBusy = isTaskBusy();
+      const progressLabel = dirSummary?.progress?.label || dirSummary?.busyText || pendingTask || "正在处理任务…";
       applyThemeAttr();
       const visible = getVisibleUpdates();
       const actionable = getActionableUpdates(visible);
@@ -2573,9 +2624,10 @@
       });
       checkBtn.addEventListener("click", (event) => {
         event.stopPropagation();
-        if (!event.isTrusted || dirSummary?.busy || backgroundCheckPending || sessionStatus === null) return;
-        // 手势只在同步点击栈内有效。索引失效后由下一次可信点击打开侧栏。
+        if (!event.isTrusted || isTaskBusy() || sessionStatus === null) return;
         if (canScanInBackground()) void checkInBackground();
+        else if (sessionStatus.sessionIndexReady) showToast(REFRESH_COVERAGE_HINT, "info");
+        // 只在缺少会话快照时使用当前点击手势打开侧栏。
         else void fpOpenSidePanel("scan");
       });
 

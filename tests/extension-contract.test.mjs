@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.20");
+  assert.equal(manifest.version, "1.5.21");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -310,7 +310,12 @@ test("下载主按钮已置顶至更新队列上方，页面浮窗通过原生 S
   assert.match(content, /fp-header-check/);
   assert.match(content, /checkBtn\.setAttribute\("aria-label", "检查更新"\)/);
   assert.match(content, /fpOpenSidePanel\("scan"\)/);
-  assert.doesNotMatch(content, /innerHTML\s*=/);
+  assert.match(content, /WNACG_FLOATING_BATCH_DOWNLOAD/);
+  assert.match(content, /WNACG_BACKGROUND_ADD_WATCH/);
+  assert.doesNotMatch(content, /fpOpenSidePanel\("(?:download|retry|add-watch)"\)/);
+  for (const code of [content, app, await read("offscreen.js")]) {
+    assert.doesNotMatch(code, /innerHTML\s*=/);
+  }
 
   assert.match(background, /WNACG_OPEN_SIDE_PANEL/);
   const panelIntent = await readFile(new URL("../panel-intent.js", import.meta.url), "utf8");

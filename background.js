@@ -5,6 +5,7 @@ import {
   isAllowedDownloadUrl,
   isSameChapterAcrossCollections,
   isSameVersionEquivalentUpdate,
+  parseUncensoredVersion,
   reconcileEquivalentChapterUpdates,
   sanitizeFileName,
   truncateUtf8
@@ -1187,7 +1188,8 @@ async function handleBackgroundScan(_message, sender) {
     const watches = state.watches.filter((watch) => watch.enabled);
     if (!watches.length) return { ok: false, state: "no_enabled_watches", message: "请先添加并启用至少一个关注项。" };
     const archiveIndex = restoreArchiveIndex(snapshot, directoryRevision, watches);
-    if (!archiveIndex) return { ok: false, state: "session_index_missing" };
+    if (!archiveIndex) return { ok: false, state: restoreArchiveIndex(snapshot, directoryRevision)
+      ? "session_index_uncovered" : "session_index_missing" };
     let reason = "";
     try {
       await setBackgroundScan(true, { progress: { ...EMPTY_PROGRESS, label: "正在后台检查更新…" } });
@@ -1209,6 +1211,9 @@ async function handleBackgroundScan(_message, sender) {
 
 const FLOATING_REPLACEMENT_NOTICE = "已保存至 Chrome 默认下载目录，未自动删除旧版 ZIP";
 const isActionableUpdate = ({ status }) => status === "pending" || status === "failed";
+const isSameFloatingVersion = (first, second) => isSameVersionEquivalentUpdate(first, second) &&
+  parseUncensoredVersion(first.title, first.comicName).uncensored ===
+  parseUncensoredVersion(second.title, second.comicName).uncensored;
 
 async function downloadFloatingZip(record, manifests) {
   const aid = String(record.downloadAid || record.aid);
@@ -1267,7 +1272,7 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
     const modeAllows = mode === "retry" ? ({ status }) => status === "failed" : isActionableUpdate;
     for (const key of keys) {
       const anchor = updates.find((record) => recordKeyFor(record) === key && modeAllows(record));
-      if (anchor && !anchors.some((record) => isSameVersionEquivalentUpdate(record, anchor))) anchors.push(anchor);
+      if (anchor && !anchors.some((record) => isSameFloatingVersion(record, anchor))) anchors.push(anchor);
     }
     const result = { ok: true, succeeded: 0, failed: 0, skipped: keys.length - anchors.length, hasReplacementNotice: false };
     if (!anchors.length) return result;
@@ -1278,7 +1283,7 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
     try {
       for (const [index, anchor] of anchors.entries()) {
         const { updates: latest } = await loadAppState();
-        const group = latest.filter((record) => isSameVersionEquivalentUpdate(record, anchor));
+        const group = latest.filter((record) => isSameFloatingVersion(record, anchor));
         // 只从同版本组投影主记录，普通版与无修正版各自保留状态。
         const [primary] = reconcileEquivalentChapterUpdates(group);
         if (!primary || !isActionableUpdate(primary) || !group.some((record) =>
@@ -1296,7 +1301,7 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
         } catch (error) {
           const reason = readableDownloadException(error);
           await updateAppState((state) => {
-            state.updates = state.updates.map((record) => isSameVersionEquivalentUpdate(record, primary) &&
+            state.updates = state.updates.map((record) => isSameFloatingVersion(record, primary) &&
               modeAllows(record) ? { ...record, status: "failed", failedAt: new Date().toISOString(), error: reason } : record);
             addActivity(state, "error", `浮窗下载失败“${primary.title}”：${reason}`);
           });
@@ -1307,7 +1312,7 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
         await updateAppState((state) => {
           const downloadedAt = new Date().toISOString();
           const { savedRelativePath, savedFileName } = saved;
-          state.updates = state.updates.map((record) => isSameVersionEquivalentUpdate(record, primary) &&
+          state.updates = state.updates.map((record) => isSameFloatingVersion(record, primary) &&
             isActionableUpdate(record) ? { ...record, status: "downloaded", selected: false, error: null,
               downloadedAt, downloadMethod: "floating-chrome", filePath: savedRelativePath, savedRelativePath, savedFileName } : record);
           addActivity(state, replacement ? "warning" : "success",

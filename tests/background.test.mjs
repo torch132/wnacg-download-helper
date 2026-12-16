@@ -1765,7 +1765,7 @@ test("后台检查拒绝外部来源，缺索引及新增未覆盖关注时明�
     await importBackground("scan-missing");
     const status = await env.scanMessage("WNACG_GET_SESSION_SCAN_STATUS");
     assert.deepEqual(status.sessionCoveredPrefixes, initialSession[SESSION_INDEX_KEY]?.coveredPrefixes || []);
-    assert.equal((await env.scanMessage()).state, "session_index_missing");
+    assert.equal((await env.scanMessage()).state, status.sessionIndexReady ? "session_index_uncovered" : "session_index_missing");
     assert.equal((await env.scanMessage("WNACG_BACKGROUND_SCAN", { tab: { url: "https://evil.example/" } })).ok, false);
     assert.deepEqual(env.sidePanelOpenCalls, []);
     assert.deepEqual(env.fetchUrls, []);
@@ -1898,6 +1898,19 @@ test("浮窗批次拒绝外部来源与非显式批次参数", async () => {
   assert.deepEqual(env.sidePanelOpenCalls, []);
 });
 
+test("普通版下载期间同键变为无修正版时，不以普通版结果覆盖新版", async () => {
+  const env = createEnvironment({ initialSession: scanSession(), localState: { updates: [batchRecord(101)] } });
+  await importBackground("floating-version-changed");
+  const running = batchMessage(env, ["album:101"]);
+  await waitFor(() => env.downloads.has(901), "普通版应开始下载");
+  const upgrade = batchRecord(101, { title: "后台漫画 101話 [無修正]" });
+  await chrome.storage.local.set({ wnacgStateV1: { ...env.local.wnacgStateV1, updates: [upgrade] } });
+  await finishFloating(env, 901);
+  assert.equal((await running).succeeded, 1);
+  assert.deepEqual(env.local.wnacgStateV1.updates, [upgrade]);
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
 const addWatchMessage = (env, prefix, sender) => env.message({
   type: "WNACG_BACKGROUND_ADD_WATCH", prefix, sourceTabId: 999
 }, sender);
@@ -1946,7 +1959,7 @@ test("浮窗添加未覆盖的合集关注只读触发标签，明确要求刷�
   assert.deepEqual(env.local.wnacgStateV1.updates.map(({ recordKey }) => recordKey), ["bundle:9000:102", "bundle:9000:103"]);
   assert.ok(env.local.wnacgStateV1.updates.every((record) => !record.localCheckedAt));
   assert.deepEqual(env.session[SESSION_INDEX_KEY].coveredPrefixes, [scanWatch.prefix]);
-  assert.equal((await env.scanMessage()).state, "session_index_missing");
+  assert.equal((await env.scanMessage()).state, "session_index_uncovered");
   assert.deepEqual(env.sidePanelOpenCalls, []);
 });
 
