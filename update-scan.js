@@ -192,7 +192,7 @@ export async function collectCurrentPageMatches(snapshot, watches, {
 // 快照只供候选识别；扫描收齐结果后一次提交，避免中断时推进半轮基线。
 export async function runUpdateScan({
   watches, sourceTabId, archiveIndex, parseAlbums = parseAlbumListHtml,
-  report = () => {}, commit = updateAppState
+  report = () => {}, commit = updateAppState, findRecordedDownload
 }) {
   const localArchive = (comicName, title, aid) => findLocalArchive(archiveIndex, comicName, title, aid);
   const localReplacement = (comicName, title) => findUncensoredReplacement(archiveIndex, comicName, title);
@@ -357,6 +357,7 @@ export async function runUpdateScan({
         existingRecords: latest.updates,
         findLocalArchive: localArchive,
         findLocalReplacement: localReplacement,
+        findRecordedDownload,
         detectedAt: scanFinishedAt
       });
       latest.updates = result.records;

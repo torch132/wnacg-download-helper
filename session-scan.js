@@ -1,3 +1,5 @@
+import { normalizeTitle, parseUncensoredVersion } from "./core.js";
+
 export const SESSION_INDEX_KEY = "wnacgLocalArchiveSessionCache";
 export const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
 const DIRECTORY_REVISION_KEY = "wnacgDirectoryRevision";
@@ -62,6 +64,26 @@ export async function readSessionArchive() {
   };
 }
 
+export function findSessionDownload(snapshot, comicName, title, aid) {
+  const uncensored = parseUncensoredVersion(title, comicName).uncensored;
+  return snapshot?.floatingDownloads?.find((entry) =>
+    normalizeTitle(entry.comicName) === normalizeTitle(comicName) &&
+    parseUncensoredVersion(entry.title, entry.comicName).uncensored === uncensored &&
+    (entry.downloadAid === String(aid) || normalizeTitle(entry.title) === normalizeTitle(title))
+  );
+}
+
+export function rememberSessionDownload(download) {
+  return withLock(SESSION_INDEX_KEY, async () => {
+    const { snapshot, directoryRevision } = await readSessionArchive();
+    if (!restoreArchiveIndex(snapshot, directoryRevision)) return;
+    const previous = findSessionDownload(snapshot, download.comicName, download.title, download.downloadAid);
+    // 默认下载目录的记录单独保存，不改变已核盘目录的覆盖范围和 ZIP 数量。
+    snapshot.floatingDownloads = [download, ...(snapshot.floatingDownloads || []).filter((entry) => entry !== previous)];
+    await chrome.storage.session.set({ [SESSION_INDEX_KEY]: snapshot });
+  });
+}
+
 function publishIndexStatus(snapshot, error = "") {
   return updateDirSummary(() => ({
     sessionIndexReady: Boolean(snapshot),
@@ -115,9 +137,9 @@ export function withCurrentSessionArchive(expected, operation) {
   });
 }
 
-export function setBackgroundScan(busy, { progress = EMPTY_PROGRESS, error = "" } = {}) {
+export function setBackgroundScan(busy, { progress = EMPTY_PROGRESS, error = "", kind = "scan" } = {}) {
   return updateDirSummary((summary) => ({
-    backgroundScan: { busy, error },
+    backgroundScan: { busy, error, kind },
     busy: busy || Boolean(summary.panelBusy),
     busyText: busy ? progress.label : summary.panelBusyText || "",
     progress: busy ? progress : summary.panelProgress || EMPTY_PROGRESS

@@ -4,6 +4,8 @@ import {
   findLongestPrefixMatch,
   isAllowedDownloadUrl,
   isSameChapterAcrossCollections,
+  isSameVersionEquivalentUpdate,
+  reconcileEquivalentChapterUpdates,
   sanitizeFileName,
   truncateUtf8
 } from "./core.js";
@@ -11,8 +13,8 @@ import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from 
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
 import { resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
 import {
-  EMPTY_PROGRESS, invalidateSessionArchive, isScanLocked, readSessionArchive,
-  restoreArchiveIndex, setBackgroundScan, updateDirSummary, withCurrentSessionArchive, withScanLock
+  DIR_SUMMARY_KEY, EMPTY_PROGRESS, findSessionDownload, invalidateSessionArchive, isScanLocked, readSessionArchive,
+  rememberSessionDownload, restoreArchiveIndex, setBackgroundScan, updateDirSummary, withCurrentSessionArchive, withScanLock
 } from "./session-scan.js";
 
 const QUICK_DOWNLOAD = "WNACG_QUICK_DOWNLOAD";
@@ -42,6 +44,7 @@ const startFlights = new Map();
 const activeMemory = new Map();
 const finishPromises = new Map();
 const setupPromises = new Map();
+const floatingDownloadWaiters = new Map();
 const collectionAdvances = new Map();
 const collectionTimers = new Map();
 const desiredPathsByUrl = new Map();
@@ -250,7 +253,7 @@ function pathMatchesRelative(actualPath, relativePath) {
   const extension = extensionMatch[1];
   const stem = relative.slice(0, -extension.length);
   const escaped = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  return new RegExp(`${escaped(stem)} \\(\\d+\\)${escaped(extension)}$`, "u").test(actual);
+  return new RegExp(`(?:^|/)${escaped(stem)} \\(\\d+\\)${escaped(extension)}$`, "u").test(actual);
 }
 
 function readableDownloadError(errorCode) {
@@ -690,20 +693,27 @@ async function startQuickDownload(request, flight) {
   };
 }
 
-async function startDownloadItem({ item, manifest, request, comicName, flight }) {
-  let relativePath = buildRelativePath(comicName, item.title || request.title, item.downloadAid);
+async function startNamedDownload({ zipUrl, comicName, title, aid }) {
+  let relativePath = buildRelativePath(comicName, title, aid);
   let downloadId;
   try {
-    downloadId = await createChromeDownload(item.zipUrl, relativePath);
+    downloadId = await createChromeDownload(zipUrl, relativePath);
   } catch (error) {
     if (!isInvalidFilenameError(error)) throw error;
     // 首选标题仍被 Chrome 拒绝时，保留漫画目录并改用只含 aid 的安全文件名重试。
-    const fallbackPath = buildRelativePath(comicName, `wnacg-${item.downloadAid}`, item.downloadAid);
+    const fallbackPath = buildRelativePath(comicName, `wnacg-${aid}`, aid);
     if (fallbackPath === relativePath) throw error;
     relativePath = fallbackPath;
-    downloadId = await createChromeDownload(item.zipUrl, relativePath);
+    downloadId = await createChromeDownload(zipUrl, relativePath);
   }
   desiredPathsByDownloadId.set(downloadId, relativePath);
+  return { downloadId, relativePath };
+}
+
+async function startDownloadItem({ item, manifest, request, comicName, flight }) {
+  const { downloadId, relativePath } = await startNamedDownload({
+    zipUrl: item.zipUrl, comicName, title: item.title || request.title, aid: item.downloadAid
+  });
 
   const metadata = {
     ...item,
@@ -809,37 +819,8 @@ async function finalizeDownload(downloadId, stateName, errorCode = null) {
   }
 
   const [downloadItem] = await chrome.downloads.search({ id: downloadId });
-  let completed = stateName === "complete";
-  let finalError = readableDownloadError(errorCode);
-  if (completed && !downloadItem) {
-    completed = false;
-    finalError = "未找到已完成的下载任务";
-  } else if (completed) {
-    const finalUrl = downloadItem.finalUrl || downloadItem.url;
-    const mime = String(downloadItem.mime || "").toLowerCase();
-    if (!isAllowedDownloadUrl(finalUrl)) {
-      completed = false;
-      finalError = "最终下载域名不受信任";
-    } else if (mime && !/(zip|octet-stream)/u.test(mime)) {
-      completed = false;
-      finalError = `文件类型不是 ZIP（${mime}）`;
-    } else if (Number(downloadItem.fileSize) === 0) {
-      completed = false;
-      finalError = "下载文件为空";
-    } else if (!pathMatchesRelative(downloadItem.filename, metadata.relativePath)) {
-      completed = false;
-      finalError = `实际保存路径不符合预期：${downloadItem.filename}`;
-    }
-  }
-
-  if (!completed && downloadItem?.filename && downloadItem.exists !== false) {
-    try {
-      await chrome.downloads.removeFile(downloadId);
-      finalError = `${finalError || "文件校验失败"}；失败文件已删除`;
-    } catch {
-      finalError = `${finalError || "文件校验失败"}；自动删除失败，请手动删除 ${downloadItem.filename}`;
-    }
-  }
+  const finalError = await checkFinishedDownload(downloadId, downloadItem, metadata.relativePath, stateName, errorCode);
+  const completed = !finalError;
 
   if (completed) {
     // Chrome 下载目录可能就是漫画库。没有句柄可核验时，标记对应会话索引待刷新。
@@ -976,6 +957,23 @@ async function finalizeDownload(downloadId, stateName, errorCode = null) {
     downloadId,
     message
   };
+}
+
+async function checkFinishedDownload(id, item, relativePath, state, errorCode) {
+  let error;
+  if (state !== "complete") error = readableDownloadError(errorCode);
+  else if (!item) error = "未找到已完成的下载任务";
+  else if (!isAllowedDownloadUrl(item.finalUrl || item.url)) error = "最终下载域名不受信任";
+  else if (item.mime && !/(zip|octet-stream)/iu.test(item.mime)) error = `文件类型不是 ZIP（${item.mime.toLowerCase()}）`;
+  else if (Number(item.fileSize) === 0) error = "下载文件为空";
+  else if (!pathMatchesRelative(item.filename, relativePath)) error = `实际保存路径不符合预期：${item.filename}`;
+  if (!error || !item?.filename || item.exists === false) return error;
+  try {
+    await chrome.downloads.removeFile(id);
+    return `${error}；失败文件已删除`;
+  } catch {
+    return `${error}；自动删除失败，请手动删除 ${item.filename}`;
+  }
 }
 
 async function markRecoveryFailure(record, reason) {
@@ -1162,7 +1160,8 @@ async function getSessionScanStatus(_message, sender) {
     return {
       panelScan: false,
       ...(interruptedPanel ? { panelBusy: false, panelBusyText: "", panelProgress: EMPTY_PROGRESS } : {}),
-      backgroundScan: { busy: false, error: "上次检查已中断，请重新检查。" },
+      backgroundScan: { busy: false, error: summary.backgroundScan?.kind === "download"
+        ? "上次浮窗下载已中断，请核对 Chrome 下载记录后重试。" : "上次检查已中断，请重新检查。" },
       busy: !interruptedPanel && Boolean(summary.panelBusy),
       busyText: interruptedPanel ? "" : summary.panelBusyText || "",
       progress: interruptedPanel ? EMPTY_PROGRESS : summary.panelProgress || EMPTY_PROGRESS
@@ -1192,6 +1191,7 @@ async function handleBackgroundScan(_message, sender) {
       await setBackgroundScan(true, { progress: { ...EMPTY_PROGRESS, label: "正在后台检查更新…" } });
       const result = await runUpdateScan({
         watches, sourceTabId: sender.tab?.id, archiveIndex, parseAlbums: parseScanAlbums,
+        findRecordedDownload: (comicName, title, aid) => findSessionDownload(snapshot, comicName, title, aid),
         report: (current, total, label) => setBackgroundScan(true, { progress: { current, total, label } }),
         commit: (mutator) => withCurrentSessionArchive(snapshot, () => updateAppState(mutator))
       });
@@ -1205,6 +1205,126 @@ async function handleBackgroundScan(_message, sender) {
   });
 }
 
+const FLOATING_REPLACEMENT_NOTICE = "已保存至 Chrome 默认下载目录，未自动删除旧版 ZIP";
+const isActionableUpdate = ({ status }) => status === "pending" || status === "failed";
+
+async function downloadFloatingZip(record, manifests) {
+  const aid = String(record.downloadAid || record.aid);
+  const sourceAid = record.isCollection ? sourceAidFor(record) : aid;
+  if (!/^\d{1,12}$/u.test(aid) || !/^\d{1,12}$/u.test(sourceAid)) throw new Error("漫画 aid 无效。");
+  // 合集子话按本轮父清单刷新链接，始终只下载被选中的子 ZIP。
+  if (!manifests.has(sourceAid)) {
+    manifests.set(sourceAid, resolveDownloadManifest({ aid: sourceAid,
+      title: record.isCollection ? record.comicName : record.title, isCollection: record.isCollection }));
+  }
+  const manifest = await manifests.get(sourceAid);
+  const item = manifest.items.find((entry) => entry.recordKey === recordKeyFor(record));
+  if (!item || !isAllowedDownloadUrl(item.zipUrl)) throw new Error("未找到受信任的章节 ZIP 链接，请重新检查更新。");
+
+  const { downloadId, relativePath } = await startNamedDownload({
+    zipUrl: item.zipUrl, comicName: record.comicName, title: record.title, aid
+  });
+  try {
+    // 先登记终态监听，再查询 Chrome，兼容下载在返回 ID 前已经完成的情况。
+    const terminal = new Promise((resolve, reject) => {
+      floatingDownloadWaiters.set(downloadId, resolve);
+      chrome.downloads.search({ id: downloadId }).then(([current]) => {
+        if (!current || ["complete", "interrupted"].includes(current.state)) {
+          resolve({ state: current?.state, error: current?.error || (current ? null : "未找到下载任务") });
+        }
+      }, reject);
+    });
+    const { state, error } = await terminal;
+    const [completed] = await chrome.downloads.search({ id: downloadId });
+    const reason = await checkFinishedDownload(downloadId, completed, relativePath, state, error);
+    if (reason) throw new Error(reason);
+    const savedFileName = completed.filename.split(/[/\\]/u).at(-1);
+    return {
+      downloadAid: aid, comicName: record.comicName, title: record.title, savedFileName,
+      savedRelativePath: `${relativePath.split("/")[0]}/${savedFileName}`
+    };
+  } finally {
+    floatingDownloadWaiters.delete(downloadId);
+    desiredPathsByDownloadId.delete(downloadId);
+    await forgetFilenamePath(item.zipUrl, relativePath);
+  }
+}
+
+async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
+  if (!validateSource(sender)) throw new Error("拒绝来自非 wnACG 列表页的下载请求。");
+  if (!["selected", "retry"].includes(mode) || !Array.isArray(recordKeys) ||
+      !recordKeys.every((key) => typeof key === "string" && /^(?:album:\d+|bundle:\d+:\d+)$/u.test(key))) {
+    throw new Error("请指定有效的章节键和下载模式。");
+  }
+  return withScanLock(async () => {
+    const summary = (await chrome.storage.local.get(DIR_SUMMARY_KEY))[DIR_SUMMARY_KEY];
+    if (summary?.panelBusy && !summary.panelScan) return { ok: false, state: "scan_busy" };
+    const { updates } = await loadAppState();
+    const keys = [...new Set(recordKeys)];
+    const anchors = [];
+    const modeAllows = mode === "retry" ? ({ status }) => status === "failed" : isActionableUpdate;
+    for (const key of keys) {
+      const anchor = updates.find((record) => recordKeyFor(record) === key && modeAllows(record));
+      if (anchor && !anchors.some((record) => isSameVersionEquivalentUpdate(record, anchor))) anchors.push(anchor);
+    }
+    const result = { ok: true, succeeded: 0, failed: 0, skipped: keys.length - anchors.length, hasReplacementNotice: false };
+    if (!anchors.length) return result;
+
+    const manifests = new Map();
+    // 下载期间可能长时间没有事件，定期调用扩展 API 避免 Worker 因空闲退出。
+    const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo().catch(() => {}), 20_000);
+    try {
+      for (const [index, anchor] of anchors.entries()) {
+        const { updates: latest } = await loadAppState();
+        const group = latest.filter((record) => isSameVersionEquivalentUpdate(record, anchor));
+        // 只从同版本组投影主记录，普通版与无修正版各自保留状态。
+        const [primary] = reconcileEquivalentChapterUpdates(group);
+        if (!primary || !isActionableUpdate(primary) || !group.some((record) =>
+          recordKeyFor(record) === recordKeyFor(anchor) && modeAllows(record))) {
+          result.skipped += 1;
+          continue;
+        }
+        const replacement = group.some((record) => record.replacement || record.replaces);
+        await setBackgroundScan(true, { kind: "download", progress: {
+          current: index + 1, total: anchors.length, label: `正在下载 ${index + 1}/${anchors.length} · ${primary.title}`
+        } });
+        let saved;
+        try {
+          saved = await downloadFloatingZip(primary, manifests);
+        } catch (error) {
+          const reason = readableDownloadException(error);
+          await updateAppState((state) => {
+            state.updates = state.updates.map((record) => isSameVersionEquivalentUpdate(record, primary) &&
+              modeAllows(record) ? { ...record, status: "failed", failedAt: new Date().toISOString(), error: reason } : record);
+            addActivity(state, "error", `浮窗下载失败“${primary.title}”：${reason}`);
+          });
+          result.failed += 1;
+          continue;
+        }
+
+        await updateAppState((state) => {
+          const downloadedAt = new Date().toISOString();
+          const { savedRelativePath, savedFileName } = saved;
+          state.updates = state.updates.map((record) => isSameVersionEquivalentUpdate(record, primary) &&
+            isActionableUpdate(record) ? { ...record, status: "downloaded", selected: false, error: null,
+              downloadedAt, downloadMethod: "floating-chrome", filePath: savedRelativePath, savedRelativePath, savedFileName } : record);
+          addActivity(state, replacement ? "warning" : "success",
+            `浮窗下载完成：${savedRelativePath}${replacement ? `。${FLOATING_REPLACEMENT_NOTICE}。` : ""}`);
+        });
+        await rememberSessionDownload(saved).catch(async (error) => {
+          await updateAppState((state) => addActivity(state, "warning", `会话下载索引写入失败：${readableDownloadException(error)}`));
+        });
+        result.succeeded += 1;
+        result.hasReplacementNotice ||= replacement;
+      }
+      return result;
+    } finally {
+      clearInterval(keepAlive);
+      await setBackgroundScan(false);
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handler = message?.type === QUICK_DOWNLOAD
     ? handleQuickDownload
@@ -1213,7 +1333,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       : message?.type === OPEN_SIDE_PANEL
         ? handleOpenSidePanel
         : message?.type === "WNACG_BACKGROUND_SCAN" ? handleBackgroundScan
-          : message?.type === "WNACG_GET_SESSION_SCAN_STATUS" ? getSessionScanStatus : null;
+          : message?.type === "WNACG_GET_SESSION_SCAN_STATUS" ? getSessionScanStatus
+            : message?.type === "WNACG_FLOATING_BATCH_DOWNLOAD" ? handleFloatingBatchDownload : null;
   if (!handler) return false;
   const respondError = (error) => {
     const reason = readableDownloadException(error);
@@ -1280,6 +1401,11 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 chrome.downloads.onChanged.addListener((delta) => {
   const stateName = delta.state?.current;
   if (stateName === "complete" || stateName === "interrupted") {
+    const floating = floatingDownloadWaiters.get(delta.id);
+    if (floating) {
+      floating({ state: stateName, error: delta.error?.current });
+      return;
+    }
     void finishDownload(delta.id, stateName, delta.error?.current).catch((error) =>
       console.error("wnACG 下载终态处理失败", error)
     );

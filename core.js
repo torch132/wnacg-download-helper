@@ -902,8 +902,17 @@ export function createUpdateCandidates({
   existingRecords = [],
   findLocalArchive = null,
   findLocalReplacement = null,
+  findRecordedDownload = null,
   detectedAt = new Date().toISOString(),
 } = {}) {
+  function applyRecordedDownload(record) {
+    const saved = findRecordedDownload?.(record.comicName, record.title, record.downloadAid || record.aid);
+    if (!saved) return false;
+    const { savedRelativePath, savedFileName } = saved;
+    Object.assign(record, { status: UPDATE_STATUS.DOWNLOADED, selected: false, error: null,
+      filePath: savedRelativePath, downloadMethod: "floating-chrome", savedRelativePath, savedFileName });
+    return true;
+  }
   // 原始历史记录不做合并或裁剪；重复只在界面投影中折叠。
   const records = existingRecords.map((record) => ({ ...record }));
   const existingByKey = new Map(
@@ -934,7 +943,8 @@ export function createUpdateCandidates({
         downloadPageUrl: album.downloadPageUrl || records[index].downloadPageUrl,
         zipUrl: album.zipUrl || records[index].zipUrl || null,
       };
-      if (findLocalArchive) {
+      const recorded = updated.status !== UPDATE_STATUS.IGNORED && applyRecordedDownload(updated);
+      if (!recorded && findLocalArchive) {
         const archive = findLocalArchive(updated.comicName, updated.title, aid);
         updated.localCheckedAt = detectedAt;
         updated.localFilePresent = Boolean(archive);
@@ -988,7 +998,7 @@ export function createUpdateCandidates({
       detectedAt,
       error: null,
     };
-    if (findLocalArchive) {
+    if (!applyRecordedDownload(candidate) && findLocalArchive) {
       const archive = findLocalArchive(candidate.comicName, candidate.title, candidate.downloadAid);
       candidate.localCheckedAt = detectedAt;
       candidate.localFilePresent = Boolean(archive);

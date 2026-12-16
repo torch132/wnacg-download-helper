@@ -159,6 +159,7 @@ function createEnvironment({
     },
     runtime: {
       id: runtimeId,
+      async getPlatformInfo() { return { os: "mac" }; },
       getURL(path = "") {
         return `chrome-extension://${runtimeId}/${String(path).replace(/^\/+/, "")}`;
       },
@@ -319,8 +320,11 @@ function createEnvironment({
     sidePanelCalls,
     offscreenCalls,
     scanProgress,
-    scanMessage(type = "WNACG_BACKGROUND_SCAN", sender = { tab: { id: 77, url: "https://www.wnacg.com/albums-index.html" } }) {
-      return new Promise((respond) => assert.equal(messageListener({ type }, sender, respond), true));
+    message(payload, sender = { tab: { id: 77, url: "https://www.wnacg.com/albums-index.html" } }) {
+      return new Promise((respond) => assert.equal(messageListener(payload, sender, respond), true));
+    },
+    scanMessage(type = "WNACG_BACKGROUND_SCAN", sender) {
+      return this.message({ type }, sender);
     },
     alarms,
     removedFiles,
@@ -1798,4 +1802,95 @@ test("扫描锁拒绝后台连点与侧栏并发，网络失败后释放锁且�
   assert.match(env.local.wnacgDirSummaryV1.backgroundScan.error, /503/);
   await setImmediate();
   assert.equal(await withScanLock(() => "已释放"), "已释放");
+});
+
+const batchMessage = (env, recordKeys, mode = "selected", sender) => env.message({
+  type: "WNACG_FLOATING_BATCH_DOWNLOAD", recordKeys, mode
+}, sender);
+const batchRecord = (aid, patch = {}) => ({
+  aid: String(aid), recordKey: `album:${aid}`, comicName: scanWatch.prefix, watchId: scanWatch.id,
+  title: `${scanWatch.prefix} ${aid}話`, status: "pending", selected: true, ...patch
+});
+
+async function finishFloating(env, id, state = "complete", error) {
+  await waitFor(() => env.downloads.has(id), `浮窗下载 ${id} 未启动`);
+  Object.assign(env.downloads.get(id), { state, error });
+  env.change({ id, state: { current: state }, error: { current: error } });
+}
+
+test("浮窗选中批次顺序下载，单项失败后继续，完成即写入会话，后续 Check 不复活洗版项", async () => {
+  const old = { fileName: "后台漫画 102話.zip", relativePath: "后台漫画/后台漫画 102話.zip",
+    chapter: { label: "102话", tags: "", uncensored: false }, source: "library" };
+  const session = scanSession();
+  session[SESSION_INDEX_KEY].entries[0][1].push(old);
+  session[SESSION_INDEX_KEY].archiveCount = 1;
+  const updated = batchRecord(102, { title: "后台漫画 102話 [無修正]", replacement: old });
+  const env = createEnvironment({
+    localState: { watches: [scanWatch], updates: [batchRecord(101), updated, batchRecord(103)] },
+    initialSession: session,
+    scanFetch: async (url) => url.includes("download-index")
+      ? new Response(downloadPage(url.match(/(\d+)\.html/u)[1]))
+      : new Response(scanPage(100) +
+          scanPage(102).replace("102話", "102話 [無修正]"))
+  });
+  await importBackground("floating-batch-selected");
+  const running = batchMessage(env, ["album:101", "album:102", "album:404"]);
+  await waitFor(() => env.downloads.has(901), "首项应启动");
+  assert.equal(env.downloadCalls, 1);
+  assert.equal((await env.scanMessage()).state, "scan_busy");
+  assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 1\/2/);
+  await finishFloating(env, 901, "interrupted", "NETWORK_FAILED");
+  await waitFor(() => env.downloads.has(902), "失败后应启动下一项");
+  env.downloads.get(902).filename = env.downloads.get(902).filename.replace(/\.zip$/u, " (1).zip");
+  await finishFloating(env, 902);
+  assert.deepEqual(await running, { ok: true, succeeded: 1, failed: 1, skipped: 1, hasReplacementNotice: true });
+  assert.equal(env.local.wnacgDirSummaryV1.busy, false);
+  const [failed, completed, unrequested] = env.local.wnacgStateV1.updates;
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /网络连接失败/);
+  assert.equal(unrequested.status, "pending");
+  assert.equal(completed.status, "downloaded");
+  assert.equal(completed.selected, false);
+  assert.equal(completed.downloadMethod, "floating-chrome");
+  assert.equal(completed.savedRelativePath, env.downloadOptions[1].filename.replace(/\.zip$/u, " (1).zip"));
+  assert.equal(completed.savedFileName, completed.savedRelativePath.split("/").at(-1));
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+  assert.ok(env.removedFiles.every((id) => id === 901), "只可清理本次失败下载，保留旧档与新版");
+  assert.match(env.local.wnacgStateV1.activity[0].message, /已保存至 Chrome 默认下载目录，未自动删除旧版 ZIP/);
+  const index = env.session[SESSION_INDEX_KEY];
+  assert.deepEqual(index.entries, session[SESSION_INDEX_KEY].entries);
+  assert.equal(index.floatingDownloads[0].savedRelativePath, completed.savedRelativePath);
+  assert.equal((await env.scanMessage()).ok, true);
+  assert.equal(env.local.wnacgStateV1.updates[1].status, "downloaded");
+  assert.equal(env.local.wnacgStateV1.updates[1].downloadMethod, "floating-chrome");
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
+test("浮窗重试只接受失败项，优先按同版合集主记录取链接，不同步无修正版", async () => {
+  const collection = { sourceAid: "9000", items: [{ aid: "102", title: "后台漫画 102話" }] };
+  const env = createEnvironment({ collection, localState: { watches: [scanWatch], updates: [
+    batchRecord(101), batchRecord(102, { status: "failed" }),
+    batchRecord(102, { recordKey: "bundle:9000:102", sourceAid: "9000", downloadAid: "102", isCollection: true }),
+    batchRecord(102, { recordKey: "bundle:9001:102", sourceAid: "9001", downloadAid: "102", isCollection: true,
+      title: "后台漫画 102話 [無修正]" })
+  ] } });
+  await importBackground("floating-batch-retry");
+  const result = batchMessage(env, ["album:101", "album:102"], "retry");
+  await finishFloating(env, 901);
+  assert.deepEqual(await result, { ok: true, succeeded: 1, failed: 0, skipped: 1, hasReplacementNotice: false });
+  assert.match(env.downloadOptions[0].url, /down\/102\/102\.zip/);
+  assert.deepEqual(env.local.wnacgStateV1.updates.map(({ status }) => status), ["pending", "downloaded", "downloaded", "pending"]);
+  assert.deepEqual(env.sidePanelOpenCalls, []);
+});
+
+test("浮窗批次拒绝外部来源与非显式批次参数", async () => {
+  const env = createEnvironment({ localState: { updates: [batchRecord(101)] } });
+  await importBackground("floating-batch-invalid");
+  assert.match((await batchMessage(env, ["album:101"], "selected", {
+    tab: { url: "https://evil.example/albums-index.html" }
+  })).message, /拒绝/);
+  assert.equal((await batchMessage(env, null)).ok, false);
+  assert.equal((await batchMessage(env, ["album:101"], "all")).ok, false);
+  assert.equal(env.downloadCalls, 0);
+  assert.deepEqual(env.sidePanelOpenCalls, []);
 });
