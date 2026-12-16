@@ -314,13 +314,13 @@ test("下载主按钮已置顶至更新队列上方，页面浮窗通过原生 S
   assert.doesNotMatch(content, /innerHTML\s*=/);
 
   assert.match(background, /WNACG_OPEN_SIDE_PANEL/);
-  assert.match(background, /WNACG_SIDE_PANEL_INTENT/);
-  assert.match(background, /wnacgSidePanelIntent/);
+  const panelIntent = await readFile(new URL("../panel-intent.js", import.meta.url), "utf8");
+  assert.match(panelIntent, /WNACG_SIDE_PANEL_INTENT/);
+  assert.match(panelIntent, /wnacgSidePanelIntent/);
   assert.match(background, /chrome\.sidePanel\.open\(/);
 
   assert.match(app, /wnacgDirSummaryV1/);
-  assert.match(app, /WNACG_SIDE_PANEL_INTENT/);
-  assert.match(app, /wnacgSidePanelIntent/);
+  assert.match(app, /receivePanelIntents/);
 
   // 零残留验证：所有运行时文件中不得再出现独立弹窗旧代码
   const runtimeBundle = [html, css, content, background, app].join("\n");

@@ -7,16 +7,17 @@ import {
   sanitizeFileName,
   truncateUtf8
 } from "./core.js";
+import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
 
 const QUICK_DOWNLOAD = "WNACG_QUICK_DOWNLOAD";
 const QUICK_DOWNLOAD_STATUS = "WNACG_QUICK_DOWNLOAD_STATUS";
 const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
 const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
-const SIDE_PANEL_INTENT = "WNACG_SIDE_PANEL_INTENT";
+
 const ACTIVE_KEY = "wnacgQuickDownloads";
 const FILENAME_PATHS_KEY = "wnacgFilenamePaths";
-const SIDE_PANEL_INTENT_KEY = "wnacgSidePanelIntent";
+
 const ALLOWED_SIDE_PANEL_INTENTS = new Set([
   "download",
   "retry",
@@ -1128,63 +1129,32 @@ function handleOpenSidePanel(message, sender) {
   if (!validateSource(sender)) {
     return Promise.reject(new Error("拒绝来自非 wnACG 列表页的侧栏打开请求。"));
   }
-  const windowId = Number.isInteger(sender?.tab?.windowId) ? sender.tab.windowId : null;
-  const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
-  if (windowId === null && tabId === null) {
-    return Promise.reject(new Error("缺少展开侧栏所需的窗口或标签页标识。"));
+  const windowId = sender?.tab?.windowId;
+  if (!Number.isInteger(windowId) || windowId < 0) {
+    return Promise.reject(new Error("缺少展开侧栏所需的窗口标识。"));
   }
   if (typeof chrome.sidePanel?.open !== "function") {
     return Promise.reject(new Error("当前 Chrome 版本不支持自动展开侧栏。"));
   }
 
+  // 必须在 onMessage 的同步栈打开侧栏，等打开成功后才能发布可执行的意图。
+  const openPromise = chrome.sidePanel.open({ windowId });
   const rawIntent = String(message?.intent || "manage").trim();
-  const intent = ALLOWED_SIDE_PANEL_INTENTS.has(rawIntent) ? rawIntent : "manage";
-  const prefix = String(message?.prefix || "").trim().slice(0, 180);
   const intentPayload = {
-    intent,
-    prefix,
-    sourceTabId: tabId,
+    requestId: crypto.randomUUID(),
+    windowId,
+    intent: ALLOWED_SIDE_PANEL_INTENTS.has(rawIntent) ? rawIntent : "manage",
+    prefix: String(message?.prefix || "").trim().slice(0, 180),
+    sourceTabId: sender.tab.id,
     createdAt: Date.now()
   };
-  const openOptions = windowId !== null ? { windowId } : { tabId };
-
-  // 必须在任何 storage.session 异步操作之前同步调用 chrome.sidePanel.open()，以保住用户手势。
-  let openPromise;
-  try {
-    openPromise = Promise.resolve(chrome.sidePanel.open(openOptions));
-  } catch (error) {
-    return Promise.reject(error);
-  }
-
-  // 双通道传递意图：写入 session 供冷启动侧栏读取消费，同时广播消息供已打开侧栏立即聚焦。
-  const persistPromise = typeof chrome.storage?.session?.set === "function"
-    ? Promise.resolve(chrome.storage.session.set({ [SIDE_PANEL_INTENT_KEY]: intentPayload })).catch(() => {})
-    : Promise.resolve();
-  if (typeof chrome.runtime?.sendMessage === "function") {
-    Promise.resolve(chrome.runtime.sendMessage({
-      type: SIDE_PANEL_INTENT,
-      ...intentPayload
-    })).catch(() => {});
-  }
-
-  return openPromise.then(
-    async () => {
-      await persistPromise;
-      return {
-        ok: true,
-        ...(windowId !== null ? { windowId } : { tabId })
-      };
-    },
-    async (error) => {
-      // 自动展开侧栏失败时清理刚写入的待消费意图，防止用户后续手动打开侧栏时误触发引导。
-      await persistPromise;
-      if (typeof chrome.storage?.session?.remove === "function") {
-        await Promise.resolve(chrome.storage.session.remove(SIDE_PANEL_INTENT_KEY)).catch(() => {});
-      }
-      const reason = readableDownloadException(error);
-      return { ok: false, state: "error", error: reason, message: reason };
-    }
-  );
+  return openPromise.then(async () => {
+    await withPanelIntents((intents, save) => save([
+      ...intents.filter(isFreshPanelIntent), intentPayload
+    ]));
+    void chrome.runtime.sendMessage({ type: SIDE_PANEL_INTENT_MESSAGE, ...intentPayload }).catch(() => {});
+    return { ok: true, windowId };
+  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1196,12 +1166,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ? handleOpenSidePanel
         : null;
   if (!handler) return false;
-  handler(message, sender)
-    .then(sendResponse)
-    .catch((error) => {
-      const reason = readableDownloadException(error);
-      sendResponse({ ok: false, state: "error", error: reason, message: reason });
-    });
+  const respondError = (error) => {
+    const reason = readableDownloadException(error);
+    sendResponse({ ok: false, state: "error", error: reason, message: reason });
+  };
+  try {
+    handler(message, sender).then(sendResponse).catch(respondError);
+  } catch (error) {
+    respondError(error);
+  }
   return true;
 });
 

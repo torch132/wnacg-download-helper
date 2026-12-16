@@ -43,14 +43,14 @@ import {
   updateAppState
 } from "./storage.js";
 
+import { SIDE_PANEL_INTENT_KEY, SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
+
 const CATEGORY_URL = "https://www.wnacg.com/albums-index-cate-20.html";
 const MAX_SCAN_PAGES = 20;
 const MAX_TAG_SCAN_PAGES = 15;
 const REQUEST_TIMEOUT_MS = 20_000;
 const DIR_SUMMARY_KEY = "wnacgDirSummaryV1";
-const SIDE_PANEL_INTENT_MESSAGE = "WNACG_SIDE_PANEL_INTENT";
-const SIDE_PANEL_INTENT_KEY = "wnacgSidePanelIntent";
-const SIDE_PANEL_INTENT_TTL_MS = 30_000;
+
 const DIR_SUMMARY_THROTTLE_MS = 150;
 
 let state;
@@ -63,6 +63,7 @@ let currentPageSnapshot = null;
 let editingWatchId = null;
 let busy = false;
 let permissionPending = false;
+let savePermissionPending = false;
 let pendingExternalSync = false;
 let inLocalCommit = 0;
 let activeConfirmAbort = null;
@@ -76,6 +77,7 @@ let lastProgressState = { current: 0, total: 0, label: "" };
 let dirSummaryTimer = null;
 let lastDirSummaryWrittenAt = 0;
 let panelInitialized = false;
+let panelWindowId;
 let activePanelIntent = null;
 let pendingPanelIntent = null;
 let queuedPanelIntent = null;
@@ -125,6 +127,10 @@ async function syncPendingExternalState() {
 }
 
 function handleStorageChanged(changes, areaName) {
+  if (areaName === "session" && changes?.[SIDE_PANEL_INTENT_KEY]?.newValue) {
+    void receivePanelIntents();
+    return;
+  }
   if (areaName !== "local" || !changes?.[STORAGE_KEY]?.newValue || !state) return;
   // 侧栏执行长时间任务期间先记录待刷新，待任务结束时再重读同步，避免撕裂进行中的 UI 状态。
   if (busy) {
@@ -137,46 +143,23 @@ function handleStorageChanged(changes, areaName) {
   }
 }
 
-function normalizePanelIntent(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const intent = String(raw.intent || "").trim();
-  if (!intent) return null;
-  const prefix = String(raw.prefix || "").trim().slice(0, 180);
-  const rawTabId = Number(raw.sourceTabId);
-  const sourceTabId = Number.isInteger(rawTabId) && rawTabId > 0 ? rawTabId : null;
-  const createdAt = Number(raw.createdAt);
-  return {
-    intent,
-    prefix,
-    sourceTabId,
-    createdAt: Number.isFinite(createdAt) ? createdAt : Date.now()
-  };
-}
-
-function isFreshPanelIntent(payload) {
-  if (!payload) return false;
-  const age = Date.now() - Number(payload.createdAt || 0);
-  return Number.isFinite(age) && age >= -5_000 && age <= SIDE_PANEL_INTENT_TTL_MS;
-}
-
-/**
- * 侧栏冷启动时读取并消费后台写入 chrome.storage.session 的一次性浮窗意图，
- * 超过 30 秒的陈旧记录会被直接丢弃并清理，避免影响后续手动打开侧栏。
- */
-async function consumeStoredPanelIntent() {
-  const sessionStorage = globalThis.chrome?.storage?.session;
-  if (typeof sessionStorage?.get !== "function") return null;
+// 冷启动、迟到的 session 写入和实时消息都用同一把锁认领记录。
+async function receivePanelIntents({ fromColdStart = false } = {}) {
+  if (!Number.isInteger(panelWindowId)) return;
   try {
-    const stored = await sessionStorage.get(SIDE_PANEL_INTENT_KEY);
-    const raw = stored?.[SIDE_PANEL_INTENT_KEY];
-    if (raw === undefined) return null;
-    if (typeof sessionStorage.remove === "function") {
-      await Promise.resolve(sessionStorage.remove(SIDE_PANEL_INTENT_KEY)).catch(() => {});
-    }
-    const normalized = normalizePanelIntent(raw);
-    return isFreshPanelIntent(normalized) ? normalized : null;
-  } catch {
-    return null;
+    await withPanelIntents(async (intents, save) => {
+      const fresh = intents.filter(isFreshPanelIntent);
+      const received = fresh.filter((item) => item.windowId === panelWindowId && item.requestId);
+      const claimed = new Set(received.map((item) => item.requestId));
+      const remaining = fresh.filter((item) => !claimed.has(item.requestId));
+      if (remaining.length !== intents.length) await save(remaining);
+      for (const item of new Map(received.map((intent) => [intent.requestId, intent])).values()) {
+        if (!panelInitialized) queuedPanelIntent = item;
+        else applyPanelIntent(item, { fromColdStart });
+      }
+    });
+  } catch (error) {
+    console.warn("wnACG 侧栏意图读取失败", error);
   }
 }
 
@@ -289,10 +272,8 @@ function promptScanAuthorizationBanner() {
   directoryDrawerUserToggled = true;
   setDirectoryDrawerOpen(true);
   const canQuickReauth = Boolean(libraryHandle && lastLibraryPermission === "prompt");
-  const actionLabel = canQuickReauth ? "授权目录并立即检查更新" : "选择漫画库并检查更新";
-  const bannerText = canQuickReauth
-    ? "点击下方按钮授权本地漫画库并立即检查更新；在 Chrome 弹窗中选择「每次访问都允许」可避免关闭侧栏后重复授权。"
-    : "检查更新前请先选择本地漫画库，授权完成后将立即自动开始检查更新。";
+  const actionLabel = canQuickReauth ? "授权漫画库并检查更新" : "选择漫画库并检查更新";
+  const bannerText = "授权本次 Chrome 会话的漫画库读取后将自动开始检查更新。";
   setPanelIntentBanner(bannerText, "warning", { label: actionLabel });
   highlightIntentTargets(elements["panel-intent-action"], elements["choose-library-btn"]);
   elements["panel-intent-action"]?.focus?.();
@@ -304,10 +285,8 @@ function promptScanAuthorizationBanner() {
  * 避免无手势上下文下抛出 SecurityError。
  */
 function applyPanelIntent(payload, { fromColdStart = false } = {}) {
-  const normalized = normalizePanelIntent(payload);
-  if (!normalized) return;
-  const { intent, prefix } = normalized;
-  activePanelIntent = normalized;
+  const { intent, prefix } = payload;
+  activePanelIntent = payload;
   pendingPanelIntent = null;
   panelTaskCompleted = false;
   clearIntentHighlights();
@@ -426,7 +405,7 @@ function applyPanelIntent(payload, { fromColdStart = false } = {}) {
       );
       return;
     }
-    if (!libraryGranted) {
+    if (!libraryGranted || permissionPending) {
       promptScanAuthorizationBanner();
       return;
     }
@@ -456,35 +435,22 @@ function applyPanelIntent(payload, { fromColdStart = false } = {}) {
 }
 
 function handleRuntimeMessage(message) {
-  if (message?.type !== SIDE_PANEL_INTENT_MESSAGE) return;
-  const incoming = normalizePanelIntent(message);
-  if (!incoming) return;
-  // 已打开的侧栏通过实时消息消费该意图后，立即清理 session 备份以防下次启动重复触发。
-  if (typeof globalThis.chrome?.storage?.session?.remove === "function") {
-    void Promise.resolve(chrome.storage.session.remove(SIDE_PANEL_INTENT_KEY)).catch(() => {});
+  if (message?.type === SIDE_PANEL_INTENT_MESSAGE && message.windowId === panelWindowId) {
+    void receivePanelIntents();
   }
-  if (!panelInitialized) {
-    queuedPanelIntent = incoming;
-    return;
-  }
-  activePanelIntent = incoming;
-  if (incoming.sourceTabId) {
-    void refreshCurrentPageSnapshot();
-  }
-  applyPanelIntent(incoming);
 }
 
 async function init() {
   collectElements();
   bindEvents();
-  const [loadedState, storedIntent] = await Promise.all([
+  const [loadedState, hostWindow] = await Promise.all([
     loadAppState(),
-    consumeStoredPanelIntent()
+    chrome.windows.getCurrent()
   ]);
   state = loadedState;
-  if (storedIntent) {
-    activePanelIntent = storedIntent;
-  }
+  panelWindowId = hostWindow.id;
+  await receivePanelIntents();
+  activePanelIntent = queuedPanelIntent;
 
   let recovered = 0;
   if (state.updates.some((record) => record.status === UPDATE_STATUS.DOWNLOADING)) {
@@ -507,6 +473,8 @@ async function init() {
     getLibraryDirectoryHandle().catch(() => null),
     refreshCurrentPageSnapshot()
   ]);
+  // 保存目录权限询问独立更新 UI，不能挡住只读检查。
+  void refreshDirectoryStatus();
   let libraryWarning = null;
   const libraryReady = await refreshLocalArchiveIndex(false).catch(async (error) => {
     libraryWarning = readableError(error);
@@ -525,8 +493,6 @@ async function init() {
       );
     });
   }
-  await refreshDirectoryStatus();
-  // 等待漫画库与保存目录的首次权限查询全部落定后再统一同步抽屉开合，避免双授权时的启动闪烁。
   directoryStatusInitialized = true;
   syncDirectoryOverview();
   if (state.watches.length === 0 && state.updates.length === 0) {
@@ -534,10 +500,9 @@ async function init() {
   }
   renderAll();
   panelInitialized = true;
-  // 若初始化期间已收到实时 WNACG_SIDE_PANEL_INTENT，以最新实时意图优先，否则应用冷启动消费到的意图。
-  const startupIntent = queuedPanelIntent || storedIntent;
+  const startupIntent = queuedPanelIntent;
   queuedPanelIntent = null;
-  if (startupIntent) {
+  if (isFreshPanelIntent(startupIntent)) {
     applyPanelIntent(startupIntent, { fromColdStart: true });
   }
   scheduleDirSummarySync(true);
@@ -972,35 +937,6 @@ async function areSameDirectories(first, second) {
 }
 
 /**
- * 统一在用户手势内申请本地漫画库权限：
- * 若漫画库与保存目录指向同一文件夹，则一次性申请 readwrite，避免同目录在查重与下载时重复弹窗；
- * 若指向不同目录，仍严格只对漫画库申请只读 read 权限。
- */
-async function requestLibraryReadAccess() {
-  if (!libraryHandle) return { granted: false };
-  const current = await queryLibraryPermission(libraryHandle);
-  if (current === "granted") return { granted: true };
-  if (current !== "prompt") return { granted: false };
-
-  if (directoryHandle && await areSameDirectories(libraryHandle, directoryHandle)) {
-    const savePermission = await queryDirectoryPermission(directoryHandle);
-    if (savePermission === "prompt") {
-      const saveGranted = await ensureDirectoryPermission(directoryHandle, true);
-      if (!saveGranted) {
-        await refreshDirectoryStatus();
-        return { granted: false };
-      }
-      await refreshDirectoryStatus();
-      if (await queryLibraryPermission(libraryHandle) === "granted") {
-        return { granted: true };
-      }
-    }
-  }
-  const granted = await ensureLibraryPermission(libraryHandle, true);
-  return { granted };
-}
-
-/**
  * 当用户从浮窗点击 Check 触发待续检查并在侧栏完成授权后，立即无缝衔接执行检查更新，无需第二次点击。
  */
 async function continuePendingScanIntent() {
@@ -1027,7 +963,7 @@ async function handlePanelIntentAction() {
   let authorized = false;
   try {
     if (libraryHandle && await queryLibraryPermission(libraryHandle) === "prompt") {
-      const { granted } = await requestLibraryReadAccess();
+      const granted = await ensureLibraryPermission(libraryHandle, true);
       if (!granted) {
         await refreshLibraryStatus();
         showToast("尚未完成目录授权，授权后将自动开始检查更新。", "warning");
@@ -1040,9 +976,6 @@ async function handlePanelIntentAction() {
       authorized = true;
     } else {
       libraryHandle = await chooseLibraryDirectory();
-      if (await areSameDirectories(libraryHandle, directoryHandle)) {
-        await refreshDirectoryStatus();
-      }
       if (!await refreshLocalArchiveIndex(false)) {
         showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
         return;
@@ -1064,9 +997,8 @@ async function handlePanelIntentAction() {
 }
 
 async function handleDirectoryAction() {
-  if (busy || permissionPending) return;
-  permissionPending = true;
-  syncPanelIntentActionState();
+  if (busy || permissionPending || savePermissionPending) return;
+  savePermissionPending = true;
   let directoryUpdated = false;
   try {
     if (directoryHandle) {
@@ -1086,18 +1018,14 @@ async function handleDirectoryAction() {
       directoryUpdated = true;
       showToast(`已选择目录：${directoryHandle.name}`, "success");
     }
-    if (directoryUpdated && libraryHandle && await areSameDirectories(directoryHandle, libraryHandle)) {
+    if (!busy && directoryUpdated && libraryHandle && await areSameDirectories(directoryHandle, libraryHandle) && !busy && !permissionPending) {
       const libraryReady = await refreshLocalArchiveIndex(false).catch(() => false);
       if (libraryReady) renderAll();
     }
   } catch (error) {
     if (error?.name !== "AbortError") showToast(readableError(error), "error");
   } finally {
-    permissionPending = false;
-    syncPanelIntentActionState();
-  }
-  if (directoryUpdated && lastLibraryPermission === "granted") {
-    await continuePendingScanIntent();
+    savePermissionPending = false;
   }
 }
 
@@ -1175,7 +1103,7 @@ async function handleLibraryAction() {
     if (libraryHandle) {
       const permission = await queryLibraryPermission(libraryHandle);
       if (permission === "prompt") {
-        const { granted } = await requestLibraryReadAccess();
+        const granted = await ensureLibraryPermission(libraryHandle, true);
         if (granted && await refreshLocalArchiveIndex(false, [], { permissionAlreadyGranted: true })) {
           authorized = true;
           renderAll();
@@ -1186,9 +1114,6 @@ async function handleLibraryAction() {
     if (!authorized) {
       // 恢复授权未完成或需更换目录时，回落到目录选择器，避免被困在 prompt 态无法换选目录。
       libraryHandle = await chooseLibraryDirectory();
-      if (await areSameDirectories(libraryHandle, directoryHandle)) {
-        await refreshDirectoryStatus();
-      }
       if (!await refreshLocalArchiveIndex(false)) {
         showToast("无法读取所选漫画库，请确认目录可用后重新选择。", "warning");
         return;
@@ -1293,7 +1218,7 @@ async function refreshLocalArchiveIndex(
     comicNames,
     "library"
   );
-  if (directoryHandle && await queryDirectoryPermission(directoryHandle) === "granted") {
+  if (directoryHandle && lastDirectoryPermission === "granted" && !savePermissionPending) {
     try {
       const sameRoot = directoryHandle === libraryHandle ||
         await directoryHandle.isSameEntry?.(libraryHandle);
@@ -1606,7 +1531,7 @@ async function scanForUpdates({
     try {
       let permissionAlreadyGranted = false;
       if (allowPermissionRequest && libraryHandle && await queryLibraryPermission(libraryHandle) === "prompt") {
-        const { granted } = await requestLibraryReadAccess();
+        const granted = await ensureLibraryPermission(libraryHandle, true);
         if (!granted) {
           await refreshLibraryStatus();
           panelTaskCompleted = false;
@@ -1991,7 +1916,7 @@ async function downloadSelected() {
 }
 
 async function downloadRecords(recordKeys) {
-  if (busy || permissionPending) return;
+  if (busy || permissionPending || savePermissionPending) return;
   const keySet = new Set(recordKeys);
   const selected = actionableUpdates().filter((record) => keySet.has(updateKey(record)));
   if (selected.length === 0) {

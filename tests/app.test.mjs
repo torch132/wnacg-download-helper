@@ -243,6 +243,10 @@ function makeRootDir(name, folders = new Map()) {
 }
 
 let instanceCounter = 0;
+const INTENT_KEY = "wnacgSidePanelIntent";
+function makePanelIntent(raw) {
+  return { requestId: crypto.randomUUID(), windowId: 10, ...raw };
+}
 
 async function createSidePanelEnv({
   initial = {},
@@ -266,6 +270,9 @@ async function createSidePanelEnv({
   };
   const extraStorage = {};
   let sessionStorage = structuredClone(initialSession);
+  if (sessionStorage[INTENT_KEY]) {
+    sessionStorage[INTENT_KEY] = [makePanelIntent(sessionStorage[INTENT_KEY])];
+  }
   let lockTail = Promise.resolve();
   const storageListeners = new Set();
   const runtimeListeners = new Set();
@@ -370,9 +377,9 @@ async function createSidePanelEnv({
       headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
     });
   };
-  const emitStorageChange = (changes) => {
+  const emitStorageChange = (changes, area = "local") => {
     for (const listener of storageListeners) {
-      listener(structuredClone(changes), "local");
+      listener(structuredClone(changes), area);
     }
   };
   globalThis.chrome = {
@@ -405,7 +412,11 @@ async function createSidePanelEnv({
           return structuredClone(sessionStorage);
         },
         async set(value) {
+          const oldValue = sessionStorage[INTENT_KEY];
           sessionStorage = { ...sessionStorage, ...structuredClone(value) };
+          if (Object.hasOwn(value, INTENT_KEY)) {
+            emitStorageChange({ [INTENT_KEY]: { oldValue, newValue: value[INTENT_KEY] } }, "session");
+          }
         },
         async remove(keys) {
           const list = Array.isArray(keys) ? keys : [keys];
@@ -421,6 +432,7 @@ async function createSidePanelEnv({
         addListener(fn) { runtimeListeners.add(fn); }
       }
     },
+    windows: { async getCurrent() { return { id: 10 }; } },
     tabs: {
       async query() { return [{ id: 1, url: activeTabUrl }]; },
       async get(tabId) {
@@ -449,8 +461,12 @@ async function createSidePanelEnv({
     state: () => structuredClone(local),
     session: () => structuredClone(sessionStorage),
     storageKey: (key) => structuredClone(key === STORAGE_KEY ? local : extraStorage[key]),
-    dispatchRuntimeMessage(message) {
-      for (const listener of runtimeListeners) listener(message);
+    async dispatchRuntimeMessage(message) {
+      const intent = makePanelIntent(message);
+      if (!message.requestId) {
+        await chrome.storage.session.set({ [INTENT_KEY]: [intent] });
+      }
+      for (const listener of runtimeListeners) listener(intent);
     },
     async externalWrite(mutator) {
       await globalThis.navigator.locks.request("wnacg-state-write", async () => {
@@ -1170,10 +1186,7 @@ test("Side Panel 冷启动消费 session intent、热态响应实时消息并同
     assert.equal(env.state().wnacgDirSummaryV1, undefined);
 
     // 3. 侧栏已打开时接收实时 WNACG_SIDE_PANEL_INTENT 切换为 add-watch 与 verify-dirs，并清理残留 session
-    await globalThis.chrome.storage.session.set({
-      wnacgSidePanelIntent: { intent: "add-watch", prefix: "秘密教学", sourceTabId: 42, createdAt: Date.now() }
-    });
-    env.dispatchRuntimeMessage({
+    await env.dispatchRuntimeMessage({
       type: "WNACG_SIDE_PANEL_INTENT",
       intent: "add-watch",
       prefix: "秘密教学",
@@ -1186,11 +1199,12 @@ test("Side Panel 冷启动消费 session intent、热态响应实时消息并同
     assert.equal(env.id("watch-prefix-input").value, "秘密教学");
     assert.match(env.id("panel-intent-text").textContent, /秘密教学/);
 
-    env.dispatchRuntimeMessage({
+    await env.dispatchRuntimeMessage({
       type: "WNACG_SIDE_PANEL_INTENT",
       intent: "verify-dirs",
       createdAt: Date.now()
     });
+    await env.flush();
     assert.equal(env.body.dataset.dirOpen, "true");
     assert.equal(env.id("directory-drawer").hidden, false);
 
@@ -1308,7 +1322,7 @@ test("Check(intent=scan) 在漫画库已授权时冷启动与热态消息均自�
     assert.equal(coldEnv.id("panel-intent-banner").dataset.tone, "success");
 
     // 2. 热态：侧栏保持打开时再次收到 WNACG_SIDE_PANEL_INTENT(scan) -> 立即再次自动扫描
-    coldEnv.dispatchRuntimeMessage({
+    await coldEnv.dispatchRuntimeMessage({
       type: "WNACG_SIDE_PANEL_INTENT",
       intent: "scan",
       prefix: "",
@@ -1374,8 +1388,8 @@ test("Check(intent=scan) 在漫画库为 prompt 时不无手势请求权限，�
     assert.equal(envA.visits.length, 0, "未授权前不应发起站点扫描");
     assert.equal(envA.id("directory-drawer").hidden, false);
     assert.equal(envA.id("panel-intent-action").hidden, false);
-    assert.equal(envA.id("panel-intent-action").textContent, "授权目录并立即检查更新");
-    assert.match(envA.id("panel-intent-text").textContent, /每次访问都允许/);
+    assert.equal(envA.id("panel-intent-action").textContent, "授权漫画库并检查更新");
+    assert.match(envA.id("panel-intent-text").textContent, /漫画库读取后将自动开始检查更新/);
 
     await envA.id("panel-intent-action").fire("click");
     await envA.flush();
@@ -1459,10 +1473,10 @@ test("Check(intent=scan) 在漫画库为 prompt 时不无手势请求权限，�
   }
 });
 
-test("漫画库与保存目录指向同一目录时，一次 readwrite 授权同步就绪双目录且不重复弹窗", async () => {
+test("漫画库与保存目录指向同一目录时，保存目录拒写也能在只读授权后立即扫描", async () => {
   // 模拟同一物理文件夹在 IndexedDB 中保存的两个句柄（Chrome 对同路径 readwrite 授权后 read 自动为 granted）
   let sharedRead = "prompt";
-  let sharedWrite = "prompt";
+  const sharedWrite = "denied";
   const prompts = [];
   const makeSharedHandle = (tag) => ({
     name: "Downloads",
@@ -1472,12 +1486,8 @@ test("漫画库与保存目录指向同一目录时，一次 readwrite 授权同
     },
     async requestPermission(opts) {
       prompts.push(`${tag}:${opts?.mode}`);
-      if (opts?.mode === "readwrite") {
-        sharedWrite = "granted";
-        sharedRead = "granted";
-      } else {
-        sharedRead = "granted";
-      }
+      if (opts?.mode === "readwrite") return "denied";
+      sharedRead = "granted";
       return "granted";
     },
     async getDirectoryHandle() {
@@ -1514,10 +1524,10 @@ test("漫画库与保存目录指向同一目录时，一次 readwrite 授权同
     await env.id("panel-intent-action").fire("click");
     await env.flush();
 
-    assert.deepEqual(prompts, ["save:readwrite"], "同目录只应触发一次 readwrite 授权，不再对漫画库二次弹窗");
+    assert.deepEqual(prompts, ["library:read"]);
     const summary = env.storageKey("wnacgDirSummaryV1");
     assert.equal(summary.library.permission, "granted");
-    assert.equal(summary.save.permission, "granted");
+    assert.equal(summary.save.permission, "denied");
     assert.equal(env.visits.length, 1);
     assert.equal(env.state().updates[0].aid, "9702");
   } finally {
@@ -1556,7 +1566,7 @@ test("热态自动扫描期间若 Chrome 权限已回退为 prompt，安全退�
     await env.flush();
     // 模拟用户在浏览器设置中撤销权限后，再次从浮窗点击 Check
     perm = "prompt";
-    env.dispatchRuntimeMessage({
+    await env.dispatchRuntimeMessage({
       type: "WNACG_SIDE_PANEL_INTENT",
       intent: "scan",
       sourceTabId: 1,
@@ -1567,8 +1577,58 @@ test("热态自动扫描期间若 Chrome 权限已回退为 prompt，安全退�
     assert.equal(requestCalled, 0, "自动触发扫描不得在无手势上下文下调用 requestPermission");
     assert.equal(env.id("panel-intent-banner").dataset.tone, "warning");
     assert.equal(env.id("panel-intent-action").hidden, false);
-    assert.equal(env.id("panel-intent-action").textContent, "授权目录并立即检查更新");
+    assert.equal(env.id("panel-intent-action").textContent, "授权漫画库并检查更新");
     assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("侧栏首次读取为空时接收迟到的 session 意图，重复广播只扫描一次且保留其他窗口的请求", async () => {
+  const env = await createSidePanelEnv({
+    library: makeRootDir("漫画库"),
+    initial: { watches: [{ id: "w", prefix: "迟到漫画", enabled: true, baselineAid: "100", baselineKind: "series" }] },
+    mockFetch: async () => new Response(`<li class="gallary_item"><div class="title"><a href="/photos-index-aid-101.html">迟到漫画 2話</a></div></li><li class="gallary_item"><div class="title"><a href="/photos-index-aid-100.html">迟到漫画 1話</a></div></li>`)
+  });
+  try {
+    assert.equal(env.visits.length, 0);
+    const late = makePanelIntent({ intent: "scan", sourceTabId: 1, createdAt: Date.now() });
+    const other = makePanelIntent({ ...late, windowId: 99, requestId: "other-window" });
+    await chrome.storage.session.set({ [INTENT_KEY]: [other, late] });
+    await env.flush();
+    await env.dispatchRuntimeMessage({ type: "WNACG_SIDE_PANEL_INTENT", ...late });
+    await env.flush();
+    assert.equal(env.visits.length, 1);
+    assert.ok(env.state().lastScanAt);
+    assert.equal(env.state().updates[0].aid, "101");
+    assert.deepEqual(env.session()[INTENT_KEY], [other]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("保存目录授权尚未完成时收到 Check，漫画库只读扫描立即完成", async () => {
+  let finishSaveRequest;
+  const saveRoot = makeRootDir("保存目录");
+  saveRoot.queryPermission = async () => "prompt";
+  saveRoot.requestPermission = () => new Promise((resolve) => { finishSaveRequest = resolve; });
+  const env = await createSidePanelEnv({
+    library: makeRootDir("漫画库"), saveRoot,
+    initial: { watches: [{ id: "w", prefix: "忙碌漫画", enabled: true, baselineAid: "100", baselineKind: "series" }] },
+    mockFetch: async () => new Response(`<li class="gallary_item"><div class="title"><a href="/photos-index-aid-101.html">忙碌漫画 2話</a></div></li><li class="gallary_item"><div class="title"><a href="/photos-index-aid-100.html">忙碌漫画 1話</a></div></li>`)
+  });
+  try {
+    const authorizing = env.id("choose-directory-btn").fire("click");
+    await env.flush();
+    assert.equal(typeof finishSaveRequest, "function");
+    await env.dispatchRuntimeMessage({ type: "WNACG_SIDE_PANEL_INTENT", intent: "scan", createdAt: Date.now() });
+    await env.flush();
+    assert.equal(env.visits.length, 1);
+    assert.ok(env.state().lastScanAt);
+    finishSaveRequest("granted");
+    await authorizing;
+    await env.flush();
+    assert.equal(env.visits.length, 1);
   } finally {
     env.cleanup();
   }

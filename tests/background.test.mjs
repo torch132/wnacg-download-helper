@@ -1634,23 +1634,24 @@ test("WNACG_OPEN_SIDE_PANEL 严格校验来源、在任何 await 前同步调用
   assert.ok(openIdx < msgIdx, "sidePanel.open 必须在 runtime.sendMessage 之前同步调用");
   assert.ok(openIdx < returnIdx, "sidePanel.open 必须在 onMessage 同步返回前完成发起，避免丢失用户手势");
 
-  assert.equal(env.session.wnacgSidePanelIntent.intent, "add-watch");
-  assert.equal(env.session.wnacgSidePanelIntent.prefix, "秘密教学");
-  assert.equal(env.session.wnacgSidePanelIntent.sourceTabId, 42);
-  assert.equal(typeof env.session.wnacgSidePanelIntent.createdAt, "number");
+  assert.equal(env.session.wnacgSidePanelIntent[0].intent, "add-watch");
+  assert.equal(env.session.wnacgSidePanelIntent[0].prefix, "秘密教学");
+  assert.equal(env.session.wnacgSidePanelIntent[0].sourceTabId, 42);
+  assert.equal(typeof env.session.wnacgSidePanelIntent[0].createdAt, "number");
   assert.equal(env.runtimeMessages.at(-1).type, "WNACG_SIDE_PANEL_INTENT");
   assert.equal(env.runtimeMessages.at(-1).intent, "add-watch");
   assert.equal(env.runtimeMessages.at(-1).prefix, "秘密教学");
   assert.equal(env.runtimeMessages.at(-1).sourceTabId, 42);
 
-  // 3. 缺少 windowId 时降级为 { tabId }
+  // 3. 缺少 windowId 时无法保证意图窗口归属
   const fallbackTab = await env.openSidePanel(
     { intent: "scan" },
     { tab: { id: 77, url: "https://www.wnacg.com/search/?q=test" } }
   );
-  assert.equal(fallbackTab.ok, true);
-  assert.equal(fallbackTab.tabId, 77);
-  assert.deepEqual(env.sidePanelOpenCalls.at(-1), { tabId: 77 });
+  assert.equal(fallbackTab.ok, false);
+  assert.equal(env.sidePanelOpenCalls.length, 1);
+  assert.equal(env.session.wnacgSidePanelIntent[0].windowId, 10);
+  assert.equal(env.session.wnacgSidePanelIntent[0].requestId, env.runtimeMessages.at(-1).requestId);
 
   // 4. chrome.sidePanel.open 拒绝时返回 { ok: false, error } 并清理刚写入的 session intent
   const failEnv = createEnvironment({
