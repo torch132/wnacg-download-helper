@@ -390,7 +390,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 6px;
       padding: 10px 10px 10px 8px;
       background: var(--bg-card);
       border-bottom: 1px solid var(--border-subtle);
@@ -406,7 +406,7 @@
     .fp-brand {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
       min-width: 0;
       flex: 1 1 auto;
     }
@@ -495,8 +495,66 @@
     .fp-header-actions {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 4px;
       flex: 0 0 auto;
+    }
+
+    /* 顶栏常驻“检查更新”紧凑药丸按钮：与 28px 图标按钮齐高，折叠手风琴时仍可一键直达 */
+    .fp-header-check {
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--accent-border);
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      font-size: 11.5px;
+      font-weight: 650;
+      line-height: 1;
+      white-space: nowrap;
+      flex: 0 0 auto;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+    }
+
+    .fp-header-check:hover:not(:disabled) {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .fp-header-check:disabled {
+      opacity: 0.62;
+      cursor: not-allowed;
+    }
+
+    .fp-header-check svg {
+      width: 12.5px;
+      height: 12.5px;
+      flex: 0 0 auto;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2.1;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .fp-header-check.is-busy svg {
+      animation: fp-spin 1s linear infinite;
+    }
+
+    @keyframes fp-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .fp-header-check.is-busy svg {
+        animation: none;
+      }
     }
 
     .fp-icon-btn {
@@ -2412,7 +2470,7 @@
       const card = fpEl("aside", "fp-card");
       card.setAttribute("aria-label", "wnACG 更新助手浮窗");
 
-      // Header（整条可拖拽 + 右上角 [打开本地小弹窗] 与 [最小化]）
+      // Header（整条可拖拽 + 右上角 [Check]、[打开本地小弹窗] 与 [最小化]）
       const header = fpEl("header", "fp-header");
       const brand = fpEl("div", "fp-brand");
       const grip = fpEl("span", "fp-grip");
@@ -2421,13 +2479,14 @@
       logo.append(fpIcon("logo"));
       const copy = fpEl("div", "fp-brand-copy");
       copy.append(fpEl("div", "fp-title", "wnACG 更新助手"));
-      const sub = fpEl("div", `fp-subtitle${dirSummary?.busy ? " is-busy" : ""}`);
+      const isBusy = Boolean(dirSummary?.busy);
+      const sub = fpEl("div", `fp-subtitle${isBusy ? " is-busy" : ""}`);
       const syncDot = fpEl(
         "span",
-        `fp-sync-dot${dirSummary?.busy ? " is-busy" : dirSummary?.save?.permission === "granted" && dirSummary?.library?.permission === "granted" ? "" : " is-warn"}`
+        `fp-sync-dot${isBusy ? " is-busy" : dirSummary?.save?.permission === "granted" && dirSummary?.library?.permission === "granted" ? "" : " is-warn"}`
       );
       const syncTime = fpFormatTime(dirSummary?.updatedAt || appState.lastScanAt);
-      const subText = dirSummary?.busy
+      const subText = isBusy
         ? (dirSummary.progress?.label || dirSummary.busyText || "弹窗任务进行中")
         : syncTime
           ? `${syncTime} 已同步 · 拖拽移动`
@@ -2437,6 +2496,23 @@
       brand.append(grip, logo, copy);
 
       const headerActions = fpEl("div", "fp-header-actions");
+      // 顶部常驻 Check 按钮：复用单实例临时小弹窗 intent=scan 链路，阻断事件冒泡以免误触发标题栏拖拽。
+      const checkBtn = fpEl("button", `fp-header-check${isBusy ? " is-busy" : ""}`);
+      checkBtn.type = "button";
+      checkBtn.disabled = isBusy;
+      checkBtn.title = isBusy ? "Checking..." : "检查更新";
+      checkBtn.setAttribute("aria-label", "检查更新");
+      checkBtn.setAttribute("aria-busy", String(isBusy));
+      checkBtn.append(fpIcon("retry"), fpEl("span", "", "Check"));
+      checkBtn.addEventListener("pointerdown", (event) => {
+        event.stopPropagation();
+      });
+      checkBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (isBusy) return;
+        void fpOpenPopup("scan");
+      });
+
       const popBtn = fpEl("button", "fp-icon-btn is-accent");
       popBtn.type = "button";
       popBtn.title = "打开本地小弹窗";
@@ -2457,7 +2533,7 @@
         render();
       });
 
-      headerActions.append(popBtn, minBtn);
+      headerActions.append(checkBtn, popBtn, minBtn);
       header.append(brand, headerActions);
       bindDrag(header, card);
 

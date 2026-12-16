@@ -306,6 +306,9 @@ test("下载主按钮已置顶至更新队列上方，且页面浮窗采用 Shad
   assert.match(content, /wnacg-state-write/);
   assert.match(content, /wnacgFloatingUiV1/);
   assert.match(content, /wnacgDirSummaryV1/);
+  assert.match(content, /fp-header-check/);
+  assert.match(content, /checkBtn\.setAttribute\("aria-label", "检查更新"\)/);
+  assert.match(content, /fpOpenPopup\("scan"\)/);
   assert.doesNotMatch(content, /innerHTML\s*=/);
 
   assert.match(background, /WNACG_OPEN_POPUP/);
