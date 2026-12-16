@@ -1,24 +1,25 @@
 import {
-  extractChapterLabel,
+  MAX_FOLDER_BYTES,
+  buildArchiveEntry,
+  findLocalArchive,
+  findUncensoredReplacement,
   hasZipLocalFileHeader,
   hasZipSignature,
-  normalizeTitle,
-  parseUncensoredVersion,
   parseZip64EndOfCentralDirectory,
   parseZipEndOfCentralDirectory,
   sanitizeFileName,
   truncateUtf8,
+  truncatedFileBase,
   validateZipCentralDirectory
 } from "./core.js";
+
+export { findLocalArchive, findUncensoredReplacement };
 
 const DB_NAME = "wnacg-directory-access";
 const STORE_NAME = "handles";
 const ROOT_KEY = "download-root";
 const LIBRARY_KEY = "comic-library-root";
 const PERMISSION_QUERY_TIMEOUT_MS = 2_000;
-const MAX_FOLDER_BYTES = 80;
-const MAX_FILE_BASE_BYTES = 180;
-const UTF8_ENCODER = new TextEncoder();
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -121,33 +122,6 @@ export async function ensureLibraryWritePermission(handle, request = false) {
   }
 }
 
-function normalizedArchiveStem(fileName) {
-  return normalizeTitle(String(fileName).replace(/\.zip$/iu, ""))
-    .replace(/ \(\d+\)$/u, "");
-}
-
-function normalizeChapterIdentity(label) {
-  return normalizeTitle(label).replace(/^第/u, "").replace(/話/gu, "话").replace(/巻/gu, "卷");
-}
-
-function chapterIdentity(title, comicName) {
-  const { text: withoutMarker, uncensored } = parseUncensoredVersion(title, comicName);
-  // 除无修正外，其他版本标签仍必须逐字一致。
-  const tags = withoutMarker.match(/(?:\s*\[[^\]]+\])+$/u)?.[0] || "";
-  const withoutTags = tags ? withoutMarker.slice(0, -tags.length).trim() : withoutMarker;
-  return {
-    label: normalizeChapterIdentity(
-      extractChapterLabel(withoutTags, { seriesPrefix: comicName }) || ""
-    ),
-    tags: tags.replace(/\s+/gu, ""),
-    uncensored
-  };
-}
-
-function aidFromArchiveStem(stem) {
-  return stem.match(/(?:^wnacg-|\[aid-)(\d+)(?:-\d+)?\]?$/iu)?.[1] || null;
-}
-
 /**
  * 只读取授权漫画库的第一层漫画文件夹及其中 ZIP；不进入子目录、不写入文件。
  * 返回 Map<漫画名, Array<{fileName, relativePath, size, stem, aid, chapter}>>。
@@ -158,7 +132,7 @@ export async function scanLocalArchiveIndex(rootHandle, comicNames = [], source 
   for (const comicName of new Set(comicNames.map((name) => String(name).trim()).filter(Boolean))) {
     const folderNames = [...new Set([
       sanitizeFileName(comicName),
-      truncateUtf8(sanitizeFileName(comicName), 80)
+      truncateUtf8(sanitizeFileName(comicName), MAX_FOLDER_BYTES)
     ])];
     const archives = [];
     for (const folderName of folderNames) {
@@ -177,59 +151,19 @@ export async function scanLocalArchiveIndex(rootHandle, comicNames = [], source 
         if (!hasZipSignature(signature) || signature[2] !== 0x03 || signature[3] !== 0x04) {
           continue;
         }
-        const stem = normalizedArchiveStem(handle.name);
-        archives.push({
+        archives.push(buildArchiveEntry({
           fileName: handle.name,
           relativePath: `${folderName}/${handle.name}`,
           size: file.size,
           lastModified: file.lastModified,
           source,
-          stem,
-          aid: aidFromArchiveStem(stem),
-          chapter: chapterIdentity(stem, comicName)
-        });
+          comicName
+        }));
       }
     }
     index.set(comicName, archives);
   }
   return index;
-}
-
-/** 精确标题优先（兼容完整标题与 180B 截断标题），随后是文件名中的 aid，最后才使用唯一且版本一致的话数。 */
-export function findLocalArchive(index, comicName, title, aid) {
-  const archives = index?.get?.(String(comicName).trim()) || [];
-  const sanitizedTitle = sanitizeFileName(title).replace(/\.zip$/iu, "");
-  const titleStems = new Set([
-    normalizedArchiveStem(sanitizedTitle),
-    normalizedArchiveStem(truncateUtf8(sanitizedTitle, MAX_FILE_BASE_BYTES))
-  ]);
-  const exact = archives.find((archive) => titleStems.has(archive.stem));
-  if (exact) return { ...exact, matchKind: "title" };
-
-  const strongAid = String(aid ?? "").trim();
-  const chapter = chapterIdentity(title, comicName);
-  if (/^\d+$/u.test(strongAid)) {
-    const aidMatch = archives.find((archive) => archive.aid === strongAid &&
-      (!chapter.uncensored || archive.chapter.uncensored));
-    if (aidMatch) return { ...aidMatch, matchKind: "aid" };
-  }
-
-  if (!chapter.label) return null;
-  const matches = archives.filter((archive) =>
-    archive.chapter.label === chapter.label && archive.chapter.tags === chapter.tags &&
-    archive.chapter.uncensored === chapter.uncensored
-  );
-  return matches.length === 1 ? { ...matches[0], matchKind: "chapter" } : null;
-}
-
-export function findUncensoredReplacement(index, comicName, title) {
-  const target = chapterIdentity(title, comicName);
-  if (!target.uncensored || !target.label) return null;
-  const matches = (index?.get?.(String(comicName).trim()) || []).filter((archive) =>
-    archive.chapter.label === target.label && archive.chapter.tags === target.tags &&
-    !archive.chapter.uncensored && !archive.aid
-  );
-  return matches.length === 1 ? { ...matches[0], matchKind: "replacement" } : null;
 }
 
 export async function removeLocalArchive(rootHandle, archive) {
@@ -277,14 +211,6 @@ async function existingFileSize(directory, name) {
     if (error?.name === "NotFoundError") return null;
     throw error;
   }
-}
-
-function truncatedFileBase(title, aid, suffix = "") {
-  const fallback = `wnacg-${aid}`;
-  const rawBase = sanitizeFileName(title).replace(/\.zip$/iu, "") || fallback;
-  const suffixBytes = UTF8_ENCODER.encode(suffix).byteLength;
-  const budget = Math.max(16, MAX_FILE_BASE_BYTES - suffixBytes);
-  return truncateUtf8(rawBase, budget) || truncateUtf8(fallback, budget) || "wnacg";
 }
 
 async function chooseAvailableName(directory, title, aid) {

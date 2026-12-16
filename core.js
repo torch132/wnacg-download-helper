@@ -1091,6 +1091,105 @@ export function hasZipSignature(value) {
   return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
 }
 
+export const MAX_FOLDER_BYTES = 80;
+export const MAX_FILE_BASE_BYTES = 180;
+const ARCHIVE_UTF8_ENCODER = new TextEncoder();
+
+export function normalizedArchiveStem(fileName) {
+  return normalizeTitle(String(fileName).replace(/\.zip$/iu, ""))
+    .replace(/ \(\d+\)$/u, "");
+}
+
+function normalizeChapterIdentity(label) {
+  return normalizeTitle(label).replace(/^第/u, "").replace(/話/gu, "话").replace(/巻/gu, "卷");
+}
+
+export function chapterIdentity(title, comicName) {
+  const { text: withoutMarker, uncensored } = parseUncensoredVersion(title, comicName);
+  // 除无修正外，其他版本标签仍必须逐字一致。
+  const tags = withoutMarker.match(/(?:\s*\[[^\]]+\])+$/u)?.[0] || "";
+  const withoutTags = tags ? withoutMarker.slice(0, -tags.length).trim() : withoutMarker;
+  return {
+    label: normalizeChapterIdentity(
+      extractChapterLabel(withoutTags, { seriesPrefix: comicName }) || ""
+    ),
+    tags: tags.replace(/\s+/gu, ""),
+    uncensored
+  };
+}
+
+export function aidFromArchiveStem(stem) {
+  return stem.match(/(?:^wnacg-|\[aid-)(\d+)(?:-\d+)?\]?$/iu)?.[1] || null;
+}
+
+/** 构造与 scanLocalArchiveIndex() 完全一致的本地 ZIP 归档元数据条目。 */
+export function buildArchiveEntry({
+  fileName,
+  relativePath,
+  size,
+  lastModified,
+  source = "library",
+  comicName
+}) {
+  const stem = normalizedArchiveStem(fileName);
+  return {
+    fileName,
+    relativePath,
+    size,
+    lastModified,
+    source,
+    stem,
+    aid: aidFromArchiveStem(stem),
+    chapter: chapterIdentity(stem, comicName)
+  };
+}
+
+/** 按 UTF-8 字节预算截断文件基名（上限 180B），避免触发单组件 255B 限制。 */
+export function truncatedFileBase(title, aid, suffix = "") {
+  const fallback = `wnacg-${aid}`;
+  const rawBase = sanitizeFileName(title).replace(/\.zip$/iu, "") || fallback;
+  const suffixBytes = ARCHIVE_UTF8_ENCODER.encode(suffix).byteLength;
+  const budget = Math.max(16, MAX_FILE_BASE_BYTES - suffixBytes);
+  return truncateUtf8(rawBase, budget) || truncateUtf8(fallback, budget) || "wnacg";
+}
+
+/** 精确标题优先（兼容完整标题与 180B 截断标题），随后是文件名中的 aid，最后才使用唯一且版本一致的话数。 */
+export function findLocalArchive(index, comicName, title, aid) {
+  const archives = index?.get?.(String(comicName).trim()) || [];
+  const sanitizedTitle = sanitizeFileName(title).replace(/\.zip$/iu, "");
+  const titleStems = new Set([
+    normalizedArchiveStem(sanitizedTitle),
+    normalizedArchiveStem(truncateUtf8(sanitizedTitle, MAX_FILE_BASE_BYTES))
+  ]);
+  const exact = archives.find((archive) => titleStems.has(archive.stem));
+  if (exact) return { ...exact, matchKind: "title" };
+
+  const strongAid = String(aid ?? "").trim();
+  const chapter = chapterIdentity(title, comicName);
+  if (/^\d+$/u.test(strongAid)) {
+    const aidMatch = archives.find((archive) => archive.aid === strongAid &&
+      (!chapter.uncensored || archive.chapter.uncensored));
+    if (aidMatch) return { ...aidMatch, matchKind: "aid" };
+  }
+
+  if (!chapter.label) return null;
+  const matches = archives.filter((archive) =>
+    archive.chapter.label === chapter.label && archive.chapter.tags === chapter.tags &&
+    archive.chapter.uncensored === chapter.uncensored
+  );
+  return matches.length === 1 ? { ...matches[0], matchKind: "chapter" } : null;
+}
+
+export function findUncensoredReplacement(index, comicName, title) {
+  const target = chapterIdentity(title, comicName);
+  if (!target.uncensored || !target.label) return null;
+  const matches = (index?.get?.(String(comicName).trim()) || []).filter((archive) =>
+    archive.chapter.label === target.label && archive.chapter.tags === target.tags &&
+    !archive.chapter.uncensored && !archive.aid
+  );
+  return matches.length === 1 ? { ...matches[0], matchKind: "replacement" } : null;
+}
+
 /** 校验 ZIP 本地文件头 4 字节签名（PK\x03\x04）。 */
 export function hasZipLocalFileHeader(value) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value ?? []);
