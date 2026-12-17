@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.23");
+  assert.equal(manifest.version, "1.5.24");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -229,7 +229,7 @@ test("列表页下载图标注入日期区域并通过后台保存到漫画目�
   assert.match(css, /\.wnacg-helper-download\s*\{/);
   assert.match(css, /\.wnacg-helper-title-token\.is-translation\s*\{[^}]*#ff677d;[^}]*#4a1822;/s);
   assert.match(css, /\.wnacg-helper-title-token\.is-dl\s*\{[^}]*#a8e6cf;[^}]*#24483d;/s);
-  assert.match(css, /\.wnacg-helper-title-token\.is-uncensored\s*\{[^}]*#6a9cbb;/s);
+  assert.match(css, /\.wnacg-helper-title-token\.is-uncensored\s*\{[^}]*#6a9cbb;[^}]*#142b38;/s);
   assert.match(css, /vertical-align:\s*middle/);
   assert.match(background, /resolveDownloadManifest/);
   assert.match(core, /parseDownloadItemsText/);
@@ -342,4 +342,44 @@ test("下载主按钮已置顶至更新队列上方，页面浮窗通过原生 S
   ]) {
     assert.doesNotMatch(runtimeBundle, legacy, `运行时代码中不应残留旧弹窗标识：${legacy}`);
   }
+});
+
+test("列表卡片高亮标签盒模型对齐 60px/40px 容器边界，末行底部圆角不被裁切", async () => {
+  const css = await read("content-script.css");
+  const titleMatch = css.match(
+    /\.gallary_item\s+\.info\s*>\s*\.title:has\(\.wnacg-helper-title-token\)\s*\{([^}]+)\}/s
+  );
+  assert.ok(titleMatch, "应为含高亮标签的 .gallary_item .info > .title 声明行高规则");
+  const titleLineHeightMatch = titleMatch[1].match(/line-height:\s*(\d+(?:\.\d+)?)px\s*;/);
+  assert.ok(titleLineHeightMatch, "含高亮标签的标题容器应显式收敛像素行高");
+  const titleLineHeight = Number(titleLineHeightMatch[1]);
+  assert.ok(titleLineHeight * 3 <= 60, `3 行总高 ${titleLineHeight * 3}px 不得超出列表页 max-height: 60px`);
+  assert.ok(titleLineHeight * 2 <= 40, `2 行总高 ${titleLineHeight * 2}px 不得超出主页 max-height: 40px`);
+
+  const tokenMatch = css.match(/(?:^|\n)\.wnacg-helper-title-token\s*\{([^}]+)\}/s);
+  assert.ok(tokenMatch, "应存在 .wnacg-helper-title-token 规则");
+  const tokenBody = tokenMatch[1];
+  assert.match(tokenBody, /box-sizing:\s*border-box\s*;/);
+  assert.match(tokenBody, /white-space:\s*nowrap\s*;/);
+  assert.match(tokenBody, /border-radius:\s*4px\s*;/);
+
+  const marginMatch = tokenBody.match(/margin:\s*(\d+(?:\.\d+)?)(?:px)?\s+\d+(?:\.\d+)?px\s+(\d+(?:\.\d+)?)(?:px)?\s+\d+(?:\.\d+)?px\s*;/);
+  assert.ok(marginMatch, "应显式声明四向 margin");
+  const verticalMargin = Number(marginMatch[1]) + Number(marginMatch[2]);
+  assert.equal(verticalMargin, 0, "高亮标签上下 margin 应为 0，避免额外撑高行框");
+
+  const padMatch = tokenBody.match(/padding:\s*(\d+(?:\.\d+)?)px\s+\d+(?:\.\d+)?px\s*;/);
+  assert.ok(padMatch, "应显式声明上下与左右 padding");
+  const padY = Number(padMatch[1]);
+  assert.ok(padY > 0, "高亮标签应保留明确的上下内边距以呈现完整圆角");
+
+  const fontScaleMatch = tokenBody.match(/font-size:\s*(\d+(?:\.\d+)?)em\s*;/);
+  const tokenLineHeightMatch = tokenBody.match(/line-height:\s*(\d+(?:\.\d+)?)\s*;/);
+  assert.ok(fontScaleMatch && tokenLineHeightMatch, "应声明相对字号与紧凑行高");
+  const baseFontPx = 14;
+  const tokenOuterHeight = baseFontPx * Number(fontScaleMatch[1]) * Number(tokenLineHeightMatch[1]) + padY * 2 + verticalMargin;
+  assert.ok(
+    tokenOuterHeight <= titleLineHeight - 1,
+    `高亮标签外盒高度 ${tokenOuterHeight.toFixed(2)}px 必须小于容器行高 ${titleLineHeight}px 并留出至少 1px 安全余量`
+  );
 });

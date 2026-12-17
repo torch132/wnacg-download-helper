@@ -198,18 +198,28 @@ function createContentEnv({
 
     matches(selector) {
       if (this.nodeType !== 1) return false;
-      return selector.split(",").some((part) => {
-        const s = part.trim();
-        if (!s) return false;
-        if (s.startsWith(".")) return this.classList.contains(s.slice(1));
-        if (s.startsWith("#")) return this.id === s.slice(1);
-        const attrMatch = s.match(/^([a-z0-9_-]*)\[([^\]=]+)="([^"]*)"\]$/i);
+      const matchSimple = (node, s) => {
+        if (!node || node.nodeType !== 1 || !s) return false;
+        if (s.startsWith(".")) return node.classList.contains(s.slice(1));
+        if (s.startsWith("#")) return node.id === s.slice(1);
+        const attrMatch = s.match(/^([a-z0-9_-]*)\[([^\]=*]+)(\*)?="([^"]*)"\]$/i);
         if (attrMatch) {
-          const [, tag, attr, val] = attrMatch;
-          if (tag && this.tagName !== tag.toUpperCase()) return false;
-          return this.getAttribute(attr) === val;
+          const [, tag, attr, contains, val] = attrMatch;
+          if (tag && node.tagName !== tag.toUpperCase()) return false;
+          const actual = node.getAttribute(attr);
+          return contains ? String(actual || "").includes(val) : actual === val;
         }
-        return this.tagName === s.toUpperCase();
+        return node.tagName === s.toUpperCase();
+      };
+      return selector.split(",").some((part) => {
+        const chain = part.trim().split(/\s*>\s*/).filter(Boolean);
+        if (chain.length === 0) return false;
+        let cur = this;
+        for (let i = chain.length - 1; i >= 0; i -= 1) {
+          if (!matchSimple(cur, chain[i])) return false;
+          if (i > 0) cur = cur.parentElement;
+        }
+        return true;
       });
     }
 
@@ -743,4 +753,44 @@ test("浮窗在 Native Host 已挂载时跳过会话索引直接后台 Check，�
   await env.flush();
   assert.equal(env.sentMessages.length, countBefore, "外置盘未挂载时不应派发打开侧栏或后台扫描");
   assert.match(env.document.getElementById("wnacg-helper-toast-region").textContent, /外置盘未挂载/);
+});
+
+test("列表卡片高亮 [中国翻訳]/[DL版]/[無修正] 保持原标题属性且安全挂载下载按钮", async () => {
+  const env = createContentEnv();
+  const item = env.document.createElement("li");
+  item.className = "li gallary_item";
+  const info = env.document.createElement("div");
+  info.className = "info";
+  const titleDiv = env.document.createElement("div");
+  titleDiv.className = "title";
+  const link = env.document.createElement("a");
+  const fullTitle = "[無修正] [ねこのおやしろ (ましゅー)] 戦乙女といくさごと！ 〜女聖騎士編Vol.2〜 [中国翻訳] [DL版]";
+  link.setAttribute("href", "/photos-index-aid-414500.html");
+  link.setAttribute("title", fullTitle);
+  link.textContent = fullTitle;
+  titleDiv.append(link);
+  const infoCol = env.document.createElement("div");
+  infoCol.className = "info_col";
+  infoCol.textContent = "155張圖片，創建於2026-12-14";
+  info.append(titleDiv, infoCol);
+  item.append(info);
+  env.document.body.append(item);
+
+  await env.load();
+
+  const tokens = link.querySelectorAll(".wnacg-helper-title-token");
+  assert.deepEqual(
+    tokens.map((node) => ({ className: node.className, text: node.textContent })),
+    [
+      { className: "wnacg-helper-title-token is-uncensored", text: "[無修正]" },
+      { className: "wnacg-helper-title-token is-translation", text: "[中国翻訳]" },
+      { className: "wnacg-helper-title-token is-dl", text: "[DL版]" }
+    ]
+  );
+  assert.equal(link.textContent, fullTitle, "高亮拆分不得丢失或改动标题文本");
+  assert.equal(link.getAttribute("title"), fullTitle, "不得改动原链接 title 属性");
+  const downloadBtn = infoCol.querySelector(".wnacg-helper-download");
+  assert.ok(downloadBtn, "应在 .info > .info_col 注入一键下载按钮");
+  assert.equal(downloadBtn.dataset.aid, "414500");
+  assert.equal(downloadBtn.dataset.title, fullTitle);
 });

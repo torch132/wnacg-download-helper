@@ -112,15 +112,24 @@
   color: var(--wnacg-helper-danger);
 }
 
+/* wnACG 卡片标题（列表页 max-height: 60px / 主页 40px + overflow: hidden）
+   原生 14px × 1.5 = 21px 行高会使末行超出容器；含高亮标签时将行高收敛为 20px，
+   精确对齐 3×20px=60px 与 2×20px=40px 边界，同时不撑高整张卡片或挤占下方日期行。 */
+.gallary_item .info > .title:has(.wnacg-helper-title-token) {
+  line-height: 20px;
+}
+
 .wnacg-helper-title-token {
+  box-sizing: border-box;
   display: inline-block;
-  margin: 1px 3px 1px 1px;
-  padding: 0 5px;
+  margin: 0 3px 0 1px;
+  padding: 1.5px 5px;
   border-radius: 4px;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
+  font-size: 0.92em;
   font-weight: 700;
-  line-height: 1.48;
+  line-height: 1.18;
   white-space: nowrap;
   vertical-align: 0.5px;
 }
