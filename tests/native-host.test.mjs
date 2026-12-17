@@ -174,6 +174,32 @@ test("parseMountTable 与 verifyDirectoryMount 准确识别 SMB 挂载并拦截�
   assert.equal(fs.existsSync("/Volumes/wnacg-definitely-not-mounted-test"), false);
 });
 
+test("重启后共享被挂到 /Volumes/<name>-N 时按共享来源识别，来源不同或无来源配置则仍判未挂载", () => {
+  const name = `wnacg-rename-${process.pid}`;
+  const source = "//torch@Unraid-NAS._smb._tcp.local/media";
+  const dir = `/Volumes/${name}/comic/韩漫`;
+  const base = { libraryDir: dir, saveDir: dir, mountPoint: `/Volumes/${name}`, fsType: "smbfs" };
+  const table = (src, suffix) => `${src} on /Volumes/${name}${suffix} (smbfs, nodev, nosuid, mounted by liulu)`;
+
+  // 来源一致：必须进入 /Volumes/<name>-1 的真实校验。该目录不存在，所以报“无法访问挂载点”，而不是“未挂载”。
+  const hit = verifyDirectoryMount({ ...base, mountSource: source }, dir, table(source, "-1"));
+  assert.equal(hit.mounted, false);
+  assert.match(hit.error, new RegExp(`无法访问挂载点 /Volumes/${name}-1`, "u"));
+
+  // 来源不同的共享、非数字后缀、配置里没有来源：都不能误认
+  for (const [cfg, out] of [
+    [{ ...base, mountSource: source }, table("//torch@other-nas.local/media", "-1")],
+    [{ ...base, mountSource: source }, table(source, "-backup")],
+    [{ ...base }, table(source, "-1")]
+  ]) {
+    const res = verifyDirectoryMount(cfg, dir, out);
+    assert.equal(res.mounted, false);
+    assert.match(res.error, /外置盘未挂载/u);
+  }
+  assert.equal(fs.existsSync(`/Volumes/${name}`), false);
+  assert.equal(fs.existsSync(`/Volumes/${name}-1`), false);
+});
+
 test("Native Host 真实帧协议：支持拆包粘包、ping（已挂载/未挂载）与非法 origin/帧长拦截", async () => {
   const fixture = makeTempFixture();
   try {

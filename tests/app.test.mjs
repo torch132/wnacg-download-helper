@@ -1746,3 +1746,24 @@ test("侧栏启用与停用本机写入助手在用户手势中请求权限并�
     env.cleanup();
   }
 });
+
+test("侧栏在外置盘判定失败时展示助手返回的真实原因，而不是只显示目标路径", async () => {
+  const reason = "挂载卷来源与已配置共享不一致。";
+  const env = await createSidePanelEnv({
+    permissions: { async contains() { return true; } },
+    onSendMessage: async (msg) => msg?.type === "WNACG_NATIVE_STATUS"
+      ? {
+        ok: true, permitted: true, connected: true, mounted: false, writable: false,
+        libraryDir: "/Volumes/media/comic/R18+/韩漫", saveDir: "/Volumes/media/comic/R18+/韩漫", error: reason
+      }
+      : { ok: true }
+  });
+  try {
+    await env.flush();
+    assert.equal(env.id("native-status").textContent, "外置盘未挂载");
+    assert.equal(env.id("native-path").textContent, reason);
+    assert.match(env.id("native-path").title, /\/Volumes\/media\/comic/u);
+  } finally {
+    env.cleanup();
+  }
+});

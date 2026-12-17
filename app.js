@@ -776,8 +776,9 @@ function renderNativeStatus() {
     button.textContent = "停用";
   } else if (isWarn) {
     statusEl.textContent = "外置盘未挂载";
-    pathEl.textContent = targetDir || nativeStatus?.error || "请先连接外置磁盘";
-    pathEl.title = nativeStatus?.error || targetDir;
+    // 展示助手返回的真实原因（来源不一致、权限不足等也会走到这里），避免把所有失败都误判为“未插盘”。
+    pathEl.textContent = nativeStatus?.error || targetDir || "请先连接外置磁盘";
+    pathEl.title = [nativeStatus?.error, targetDir].filter(Boolean).join("\n");
     button.textContent = "停用";
   } else if (isError) {
     statusEl.textContent = "未连接";

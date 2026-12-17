@@ -104,10 +104,22 @@ function checkCallerOrigin(config) {
   }
 }
 
+/**
+ * 重启后若 `/Volumes/<name>` 已被残留目录占用，macOS 会把同一共享挂到 `/Volumes/<name>-1` 等带数字后缀的挂载点。
+ * 只在共享来源与配置完全一致时认定为同一卷，避免误写入其他共享。
+ */
+function findRenamedMount(entries, mountPoint, config) {
+  if (!config.mountSource) return null;
+  return entries.find((e) => e.mountPoint.startsWith(`${mountPoint}-`) &&
+    /^\d+$/u.test(e.mountPoint.slice(mountPoint.length + 1)) &&
+    e.source === config.mountSource && (!config.fsType || e.fsType === config.fsType)) || null;
+}
+
 /** 校验外置卷/SMB 挂载状态与设备号，绝不在断开时创建 `/Volumes/...` 幽灵目录。 */
-export function verifyDirectoryMount(config, targetDir, mountOutput) {
+export function verifyDirectoryMount(config, requestedDir, mountOutput) {
+  let targetDir = requestedDir;
   const volumesMount = String(targetDir || "").match(/^(\/Volumes\/[^/]+)(?:\/|$)/u)?.[1] || null;
-  const mountPoint = volumesMount || config.mountPoint || "/";
+  let mountPoint = volumesMount || config.mountPoint || "/";
   const requireMount = Boolean(volumesMount) || mountPoint !== "/";
   let readOnlyFlag = false;
   let mountStat = null;
@@ -121,7 +133,13 @@ export function verifyDirectoryMount(config, targetDir, mountOutput) {
     } catch {
       return { mounted: false, writable: false, error: "无法读取系统挂载表，请检查磁盘连接。" };
     }
-    const matched = entries.find((e) => e.mountPoint === mountPoint);
+    let matched = entries.find((e) => e.mountPoint === mountPoint);
+    const renamed = !matched && volumesMount ? findRenamedMount(entries, mountPoint, config) : null;
+    if (renamed) {
+      targetDir = renamed.mountPoint + targetDir.slice(mountPoint.length);
+      mountPoint = renamed.mountPoint;
+      matched = renamed;
+    }
     if (!matched) return { mounted: false, writable: false, error: `外置盘未挂载，请先连接 ${mountPoint}。` };
     if (config.fsType && matched.fsType !== config.fsType) {
       return { mounted: false, writable: false, error: `挂载卷文件系统不匹配（当前 ${matched.fsType}）。` };
