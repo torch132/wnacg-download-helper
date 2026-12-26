@@ -1767,3 +1767,179 @@ test("侧栏在外置盘判定失败时展示助手返回的真实原因，而�
     env.cleanup();
   }
 });
+
+test("侧栏批量下载 5 项峰值并发实证为 3，锁内标 downloading 并汇总多任务进度", async () => {
+  const aids = ["701", "702", "703", "704", "705"];
+  const gates = new Map();
+  let activeFetches = 0;
+  let peakFetches = 0;
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: aids.map((aid, idx) => makeChapter(aid, {
+        comicName: `并发漫画${(idx % 3) + 1}`,
+        title: `并发漫画${(idx % 3) + 1} ${aid}話`,
+        zipUrl: `${DL_HOST}/${aid}.zip`,
+        status: "pending",
+        selected: true
+      }))
+    },
+    mockFetch: async (url) => {
+      const aid = url.match(/\/(\d+)\.zip/u)[1];
+      activeFetches += 1;
+      peakFetches = Math.max(peakFetches, activeFetches);
+      const gate = Promise.withResolvers();
+      gates.set(aid, gate);
+      await gate.promise;
+      activeFetches -= 1;
+      return new Response(VALID_ZIP, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+      });
+    }
+  });
+  try {
+    const dlPromise = env.id("download-selected-btn").fire("click");
+    for (let i = 0; i < 80 && gates.size < 3; i += 1) await setImmediate();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(gates.size, 3, "侧栏首批应并发启动 3 项下载");
+    assert.equal(activeFetches, 3, "在途 fetch 并发数应严格为 3");
+    assert.equal(peakFetches, 3);
+    assert.equal(
+      env.state().updates.filter((u) => u.status === "downloading").length,
+      3,
+      "3 个在途任务均应在状态中标为 downloading"
+    );
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 0/5）");
+    assert.match(env.id("scan-status").textContent, /正在下载 3 项（已完成 0\/5）/);
+
+    // 放行第 1 项，确认第 4 项立即补位且进度更新
+    gates.get("701").resolve();
+    for (let i = 0; i < 80 && !gates.has("704"); i += 1) await setImmediate();
+    assert.equal(gates.has("704"), true, "完成 1 项后应补位第 4 项");
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 1/5）");
+
+    gates.get("702").resolve();
+    gates.get("703").resolve();
+    for (let i = 0; i < 80 && !gates.has("705"); i += 1) await setImmediate();
+    gates.get("704").resolve();
+    gates.get("705").resolve();
+
+    await dlPromise;
+    await env.flush();
+    assert.equal(peakFetches, 3);
+    assert.equal(env.state().updates.filter((u) => u.status === "downloaded").length, 5);
+    assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("侧栏同 comicName 写盘与洗版临界区严格串行：防重名覆盖竞态且安全删旧", async () => {
+  const comicName = "同漫竞态测试";
+  const old3Name = `${comicName} 3話.zip`;
+  const old4Name = `${comicName} 4話.zip`;
+  const libFiles = new Map([
+    [old3Name, new Uint8Array(VALID_ZIP)],
+    [old4Name, new Uint8Array(VALID_ZIP)]
+  ]);
+  const library = makeRootDir("漫画库", new Map([[comicName, makeMemoryFolder(libFiles)]]));
+
+  const savedFiles = new Map();
+  let activeWrites = 0;
+  let peakWrites = 0;
+  const baseSaveFolder = makeMemoryFolder(savedFiles);
+  const instrumentedSaveFolder = {
+    async getFileHandle(name, opts) {
+      const handle = await baseSaveFolder.getFileHandle(name, opts);
+      const origCreateWritable = handle.createWritable.bind(handle);
+      return {
+        ...handle,
+        async createWritable() {
+          activeWrites += 1;
+          peakWrites = Math.max(peakWrites, activeWrites);
+          const writable = await origCreateWritable();
+          return {
+            async write(bytes) {
+              // 放大异步写盘窗口，若未按 comicName 串行，并发写入必会重叠加剧并引发同名覆盖
+              await new Promise((resolve) => setTimeout(resolve, 15));
+              return writable.write(bytes);
+            },
+            async close() {
+              try {
+                return await writable.close();
+              } finally {
+                activeWrites -= 1;
+              }
+            },
+            async abort() {
+              try {
+                return await writable.abort();
+              } finally {
+                activeWrites -= 1;
+              }
+            }
+          };
+        }
+      };
+    },
+    values: () => baseSaveFolder.values(),
+    removeEntry: (name) => baseSaveFolder.removeEntry(name)
+  };
+  const saveRoot = makeRootDir("保存目录", new Map([[comicName, instrumentedSaveFolder]]));
+
+  let activeFetches = 0;
+  let peakFetches = 0;
+  const fetchGates = new Map();
+  const env = await createSidePanelEnv({
+    library,
+    saveRoot,
+    initial: {
+      watches: [{ id: "w-race", prefix: comicName, enabled: true }],
+      updates: [
+        // 两条同标题不同 aid：若 chooseAvailableName 与建档未串行，会写到同一文件名导致覆盖
+        makeChapter("801", { watchId: "w-race", comicName, title: `${comicName} 1話`, zipUrl: `${DL_HOST}/801.zip`, selected: true }),
+        makeChapter("802", { watchId: "w-race", comicName, title: `${comicName} 1話`, zipUrl: `${DL_HOST}/802.zip`, selected: true }),
+        // 两条同漫画无修正洗版项
+        makeChapter("803", { watchId: "w-race", comicName, title: `${comicName} 3話 [無修正]`, zipUrl: `${DL_HOST}/803.zip`, selected: true }),
+        makeChapter("804", { watchId: "w-race", comicName, title: `${comicName} 4話 [無修正]`, zipUrl: `${DL_HOST}/804.zip`, selected: true })
+      ]
+    },
+    mockFetch: async (url) => {
+      const aid = url.match(/\/(\d+)\.zip/u)[1];
+      activeFetches += 1;
+      peakFetches = Math.max(peakFetches, activeFetches);
+      if (["801", "802", "803"].includes(aid)) {
+        const gate = Promise.withResolvers();
+        fetchGates.set(aid, gate);
+        await gate.promise;
+      }
+      activeFetches -= 1;
+      return new Response(VALID_ZIP, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+      });
+    }
+  });
+  try {
+    const dlPromise = env.id("download-selected-btn").fire("click");
+    for (let i = 0; i < 80 && fetchGates.size < 3; i += 1) await setImmediate();
+    assert.equal(peakFetches, 3, "同漫画多话网络 fetch 仍可 3 路并发");
+
+    // 同时放行前 3 路，测试同漫画写盘临界区是否严格串行
+    for (const gate of fetchGates.values()) gate.resolve();
+    await dlPromise;
+    await env.flush();
+
+    assert.equal(peakWrites, 1, "同一 comicName 的写盘临界区峰值并发必须严格为 1");
+    assert.equal(env.state().updates.every((u) => u.status === "downloaded"), true);
+    const savedNames = [...savedFiles.keys()].sort();
+    assert.equal(savedNames.length, 4, `预期落盘 4 个不冲突文件，实际为：${savedNames.join(", ")}`);
+    assert.ok(savedNames.includes(`${comicName} 1話.zip`));
+    assert.ok(savedNames.some((n) => /1話 \[aid-80[12]\]\.zip$/u.test(n)), "同标题第二话应安全分配独立 aid 文件名");
+    assert.equal(libFiles.has(old3Name), false, "3話旧普通版应已安全删除");
+    assert.equal(libFiles.has(old4Name), false, "4話旧普通版应已安全删除");
+  } finally {
+    env.cleanup();
+  }
+});

@@ -46,6 +46,7 @@ import {
 
 const DIR_SUMMARY_THROTTLE_MS = 150;
 const NATIVE_STATUS_MESSAGE = "WNACG_NATIVE_STATUS";
+const BATCH_DOWNLOAD_CONCURRENCY = 3;
 
 let state;
 let directoryHandle = null;
@@ -1637,168 +1638,238 @@ async function downloadRecords(recordKeys) {
   setBusy(true, `准备下载 ${selected.length} 个章节…`);
   let succeeded = 0;
   let failed = 0;
+  let completedCount = 0;
+  const totalCount = selected.length;
   const refreshedCollections = new Map();
+  const inFlight = new Map();
+  const comicWriteQueues = new Map();
+  const runComicWriteSerial = (comicName, task) => {
+    const queueKey = String(comicName || "").trim();
+    const prev = comicWriteQueues.get(queueKey) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const tail = next.catch(() => {});
+    comicWriteQueues.set(queueKey, tail);
+    tail.finally(() => {
+      if (comicWriteQueues.get(queueKey) === tail) comicWriteQueues.delete(queueKey);
+    });
+    return next;
+  };
 
-  try {
-    for (let index = 0; index < selected.length; index += 1) {
-      const selectedRecord = selected[index];
-      let activeRecord = null;
-      let activeKey = null;
+  const processSelectedRecord = async (selectedRecord) => {
+    let activeRecord = null;
+    let activeKey = null;
 
-      await commitState((latest) => {
-        const group = latest.updates.filter((item) =>
-          isSameVersionEquivalentUpdate(item, selectedRecord)
-        );
-        if (group.length === 0) return;
-        const [projected] = reconcileEquivalentChapterUpdates(group);
-        // 若该章节在开始下载前已由后台或另一窗口置为终态，直接跳过不重复下载。
-        if (!projected || !isActionableStatus(projected.status)) return;
+    // 在状态写锁内原子校验并先标为 downloading，避免同版本被并发重复领取。
+    await commitState((latest) => {
+      const group = latest.updates.filter((item) =>
+        isSameVersionEquivalentUpdate(item, selectedRecord)
+      );
+      if (group.length === 0) return;
+      const [projected] = reconcileEquivalentChapterUpdates(group);
+      // 若该章节在开始下载前已由后台或另一窗口置为终态，直接跳过不重复下载。
+      if (!projected || !isActionableStatus(projected.status)) return;
 
-        // 优先流转与投影键一致的可操作原记录；若该原记录已处终态，则流转等价组内其他可操作记录，避免非法状态迁移。
-        const exactMatch = group.find(
-          (item) => updateKey(item) === updateKey(selectedRecord) && isActionableStatus(item.status)
-        );
-        const actionableTarget = exactMatch || group.find((item) => isActionableStatus(item.status));
-        if (!actionableTarget) return;
+      // 优先流转与投影键一致的可操作原记录；若该原记录已处终态，则流转等价组内其他可操作记录，避免非法状态迁移。
+      const exactMatch = group.find(
+        (item) => updateKey(item) === updateKey(selectedRecord) && isActionableStatus(item.status)
+      );
+      const actionableTarget = exactMatch || group.find((item) => isActionableStatus(item.status));
+      if (!actionableTarget) return;
 
-        activeKey = updateKey(actionableTarget);
-        activeRecord = transitionUpdate(actionableTarget, UPDATE_STATUS.DOWNLOADING, {
-          startedAt: new Date().toISOString()
-        });
-        latest.updates = latest.updates.map((item) =>
-          updateKey(item) === activeKey ? activeRecord : item
-        );
+      activeKey = updateKey(actionableTarget);
+      activeRecord = transitionUpdate(actionableTarget, UPDATE_STATUS.DOWNLOADING, {
+        startedAt: new Date().toISOString()
       });
+      latest.updates = latest.updates.map((item) =>
+        updateKey(item) === activeKey ? activeRecord : item
+      );
+    });
 
-      if (!activeRecord) continue;
-      renderAll();
+    if (!activeRecord) {
+      completedCount += 1;
+      setBatchDownloadProgress(inFlight, completedCount, totalCount, true);
+      return;
+    }
 
-      try {
-        setDownloadProgress(index, selected.length, activeRecord.title, 0, 0);
-        let zipUrl = activeRecord.zipUrl;
-        let nextDownloadPageUrl = activeRecord.downloadPageUrl;
-        if (activeRecord.isCollection) {
-          const sourceAid = String(activeRecord.sourceAid);
-          if (!refreshedCollections.has(sourceAid)) {
-            refreshedCollections.set(sourceAid, resolveDownloadItems({
-              aid: sourceAid,
-              title: activeRecord.comicName,
-              isCollection: true
-            }));
-          }
-          const currentItems = await refreshedCollections.get(sourceAid);
-          const currentItem = currentItems.find(
-            (item) => item.recordKey === activeKey
-          );
-          if (!currentItem) {
-            throw new WnacgParseError("合集下载页中已找不到该子章节，请重新扫描。");
-          }
-          zipUrl = currentItem.zipUrl;
-          nextDownloadPageUrl = currentItem.downloadPageUrl;
+    inFlight.set(activeKey, { title: activeRecord.title, written: 0, total: 0 });
+    setBatchDownloadProgress(inFlight, completedCount, totalCount, true);
+    renderAll();
+
+    try {
+      let zipUrl = activeRecord.zipUrl;
+      let nextDownloadPageUrl = activeRecord.downloadPageUrl;
+      if (activeRecord.isCollection) {
+        const sourceAid = String(activeRecord.sourceAid);
+        if (!refreshedCollections.has(sourceAid)) {
+          refreshedCollections.set(sourceAid, resolveDownloadItems({
+            aid: sourceAid,
+            title: activeRecord.comicName,
+            isCollection: true
+          }));
         }
-        if (zipUrl && !isAllowedDownloadUrl(zipUrl)) {
-          throw new WnacgParseError("记录中的合集下载地址不受信任，请重新扫描。");
+        const currentItems = await refreshedCollections.get(sourceAid);
+        const currentItem = currentItems.find(
+          (item) => item.recordKey === activeKey
+        );
+        if (!currentItem) {
+          throw new WnacgParseError("合集下载页中已找不到该子章节，请重新扫描。");
         }
-        if (!zipUrl) {
-          const downloadHtml = await fetchText(nextDownloadPageUrl);
-          zipUrl = parseDownloadPageHtml(downloadHtml, {
-            baseUrl: nextDownloadPageUrl
-          });
-        }
-        const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
-        const expectedReplacement = activeRecord.replacement;
-        const replacementRootHandle = expectedReplacement?.source === "library" ? libraryHandle
-          : expectedReplacement?.source === "save" ? directoryHandle : null;
-        let replacement = null;
-        // 从真实目录重新核对唯一旧档，缓存中的候选不能用来授权删除。
-        if (expectedReplacement && replacementRootHandle) {
-          const index = await scanLocalArchiveIndex(replacementRootHandle, [activeRecord.comicName], expectedReplacement.source);
-          const live = findUncensoredReplacement(index, activeRecord.comicName, activeRecord.title);
-          if (live?.relativePath === expectedReplacement.relativePath && live.size === expectedReplacement.size &&
-              live.lastModified === expectedReplacement.lastModified) replacement = live;
-        }
-        await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
-        const written = await writeZipReplacingArchive({
-          rootHandle: directoryHandle,
-          replacement,
-          replacementRootHandle,
-          comicName: activeRecord.comicName,
-          title: activeRecord.title,
-          aid: activeRecord.aid,
-          response,
-          onProgress: ({ written: bytes, total }) =>
-            setDownloadProgress(index, selected.length, activeRecord.title, bytes, total)
-        });
-        await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
-        const replacementCleanupError = written.replacementCleanupError
-          ? `旧版 ${replacement.relativePath} 未删除：${readableError(written.replacementCleanupError)}`
-          : expectedReplacement && !replacement
-            ? `旧版 ${expectedReplacement.relativePath} 未删除：本地文件与检查结果不一致。`
-            : null;
-        const finishedAt = new Date().toISOString();
-        const downloadedPatch = {
-          downloadPageUrl: nextDownloadPageUrl,
-          zipUrl,
-          downloadedAt: finishedAt,
-          filePath: written.relativePath,
-          bytesWritten: written.bytesWritten,
-          localCheckedAt: finishedAt,
-          localFilePresent: true,
-          localFilePath: written.relativePath,
-          replacedFilePath: replacement?.relativePath || activeRecord.replacedFilePath || null,
-          replacement: replacementCleanupError ? expectedReplacement : null,
-          replacementCleanupError
-        };
-        await commitState((latest) => {
-          latest.updates = latest.updates.map((item) => {
-            if (updateKey(item) === activeKey) {
-              return transitionUpdate(item, UPDATE_STATUS.DOWNLOADED, downloadedPatch);
-            }
-            // 同版本等价组内其他未完成记录同步收敛为已下载，防止界面再次回退显示待处理或失败。
-            if (
-              isSameVersionEquivalentUpdate(item, activeRecord) &&
-              [UPDATE_STATUS.PENDING, UPDATE_STATUS.FAILED, UPDATE_STATUS.DOWNLOADING].includes(item.status)
-            ) {
-              return {
-                ...item,
-                status: UPDATE_STATUS.DOWNLOADED,
-                selected: false,
-                error: null,
-                downloadedAt: finishedAt,
-                filePath: written.relativePath,
-                bytesWritten: written.bytesWritten,
-                localCheckedAt: finishedAt,
-                localFilePresent: true,
-                localFilePath: written.relativePath,
-                replacement: replacementCleanupError ? item.replacement : null,
-                replacementCleanupError
-              };
-            }
-            return item;
-          });
-          addActivity(latest, replacementCleanupError ? "warning" : "success",
-            replacementCleanupError || (replacement
-              ? `已下载无修正版并替换：${replacement.relativePath} → ${written.relativePath}`
-              : `已下载：${written.relativePath}`));
-        });
-        succeeded += 1;
-      } catch (error) {
-        const message = readableError(error);
-        const failedAt = new Date().toISOString();
-        await commitState((latest) => {
-          latest.updates = latest.updates.map((item) =>
-            updateKey(item) === activeKey && item.status === UPDATE_STATUS.DOWNLOADING
-              ? transitionUpdate(item, UPDATE_STATUS.FAILED, { failedAt, error: message })
-              : item
-          );
-          addActivity(latest, "error", `下载失败“${activeRecord.title}”：${message}`);
-        });
-        failed += 1;
+        zipUrl = currentItem.zipUrl;
+        nextDownloadPageUrl = currentItem.downloadPageUrl;
       }
+      if (zipUrl && !isAllowedDownloadUrl(zipUrl)) {
+        throw new WnacgParseError("记录中的合集下载地址不受信任，请重新扫描。");
+      }
+      if (!zipUrl) {
+        const downloadHtml = await fetchText(nextDownloadPageUrl);
+        zipUrl = parseDownloadPageHtml(downloadHtml, {
+          baseUrl: nextDownloadPageUrl
+        });
+      }
+      const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new Error(`ZIP 请求失败（HTTP ${response.status}）。`);
+      }
+
+      const expectedReplacement = activeRecord.replacement;
+      const replacementRootHandle = expectedReplacement?.source === "library" ? libraryHandle
+        : expectedReplacement?.source === "save" ? directoryHandle : null;
+
+      // 按 comicName 串行保护“洗版实盘重扫 + 文件名分配 + 建档写盘 + 旧档核验删除”临界区，
+      // 防止同一漫画多话并发写盘时出现重名竞态或洗版校验失准。
+      const { written, replacement, replacementCleanupError } = await runComicWriteSerial(
+        activeRecord.comicName,
+        async () => {
+          let resolvedReplacement = null;
+          try {
+            // 从真实目录重新核对唯一旧档，缓存中的候选不能用来授权删除。
+            if (expectedReplacement && replacementRootHandle) {
+              const index = await scanLocalArchiveIndex(
+                replacementRootHandle,
+                [activeRecord.comicName],
+                expectedReplacement.source
+              );
+              const live = findUncensoredReplacement(index, activeRecord.comicName, activeRecord.title);
+              if (
+                live?.relativePath === expectedReplacement.relativePath &&
+                live.size === expectedReplacement.size &&
+                live.lastModified === expectedReplacement.lastModified
+              ) {
+                resolvedReplacement = live;
+              }
+            }
+            await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
+            const saved = await writeZipReplacingArchive({
+              rootHandle: directoryHandle,
+              replacement: resolvedReplacement,
+              replacementRootHandle,
+              comicName: activeRecord.comicName,
+              title: activeRecord.title,
+              aid: activeRecord.aid,
+              response,
+              onProgress: ({ written: bytes, total }) => {
+                const entry = inFlight.get(activeKey);
+                if (!entry) return;
+                entry.written = bytes;
+                entry.total = total;
+                setBatchDownloadProgress(inFlight, completedCount, totalCount, false);
+              }
+            });
+            await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
+            const cleanupError = saved.replacementCleanupError
+              ? `旧版 ${resolvedReplacement.relativePath} 未删除：${readableError(saved.replacementCleanupError)}`
+              : expectedReplacement && !resolvedReplacement
+                ? `旧版 ${expectedReplacement.relativePath} 未删除：本地文件与检查结果不一致。`
+                : null;
+            return { written: saved, replacement: resolvedReplacement, replacementCleanupError: cleanupError };
+          } catch (error) {
+            await response.body?.cancel?.().catch(() => {});
+            throw error;
+          }
+        }
+      );
+
+      const finishedAt = new Date().toISOString();
+      const downloadedPatch = {
+        downloadPageUrl: nextDownloadPageUrl,
+        zipUrl,
+        downloadedAt: finishedAt,
+        filePath: written.relativePath,
+        bytesWritten: written.bytesWritten,
+        localCheckedAt: finishedAt,
+        localFilePresent: true,
+        localFilePath: written.relativePath,
+        replacedFilePath: replacement?.relativePath || activeRecord.replacedFilePath || null,
+        replacement: replacementCleanupError ? expectedReplacement : null,
+        replacementCleanupError
+      };
+      await commitState((latest) => {
+        latest.updates = latest.updates.map((item) => {
+          if (updateKey(item) === activeKey) {
+            return transitionUpdate(item, UPDATE_STATUS.DOWNLOADED, downloadedPatch);
+          }
+          // 同版本等价组内其他未完成记录同步收敛为已下载，防止界面再次回退显示待处理或失败。
+          if (
+            isSameVersionEquivalentUpdate(item, activeRecord) &&
+            [UPDATE_STATUS.PENDING, UPDATE_STATUS.FAILED, UPDATE_STATUS.DOWNLOADING].includes(item.status)
+          ) {
+            return {
+              ...item,
+              status: UPDATE_STATUS.DOWNLOADED,
+              selected: false,
+              error: null,
+              downloadedAt: finishedAt,
+              filePath: written.relativePath,
+              bytesWritten: written.bytesWritten,
+              localCheckedAt: finishedAt,
+              localFilePresent: true,
+              localFilePath: written.relativePath,
+              replacement: replacementCleanupError ? item.replacement : null,
+              replacementCleanupError
+            };
+          }
+          return item;
+        });
+        addActivity(latest, replacementCleanupError ? "warning" : "success",
+          replacementCleanupError || (replacement
+            ? `已下载无修正版并替换：${replacement.relativePath} → ${written.relativePath}`
+            : `已下载：${written.relativePath}`));
+      });
+      succeeded += 1;
+    } catch (error) {
+      const message = readableError(error);
+      const failedAt = new Date().toISOString();
+      await commitState((latest) => {
+        latest.updates = latest.updates.map((item) =>
+          updateKey(item) === activeKey && item.status === UPDATE_STATUS.DOWNLOADING
+            ? transitionUpdate(item, UPDATE_STATUS.FAILED, { failedAt, error: message })
+            : item
+        );
+        addActivity(latest, "error", `下载失败“${activeRecord.title}”：${message}`);
+      });
+      failed += 1;
+    } finally {
+      inFlight.delete(activeKey);
+      completedCount += 1;
+      setBatchDownloadProgress(inFlight, completedCount, totalCount, true);
       renderAll();
     }
+  };
+
+  try {
+    let nextIndex = 0;
+    const workerCount = Math.min(BATCH_DOWNLOAD_CONCURRENCY, totalCount);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+        if (currentIndex >= totalCount) break;
+        await processSelectedRecord(selected[currentIndex]);
+      }
+    }));
   } finally {
-    // 无论循环内部发生任何同步或异步异常，确保解除忙碌态并处理挂起的外部存储同步。
+    // 无论并发池内部发生任何同步或异步异常，确保解除忙碌态并处理挂起的外部存储同步。
     setBusy(false);
   }
 
@@ -2164,31 +2235,61 @@ function setScanProgress(current, total, message) {
   scheduleDirSummarySync(true);
 }
 
-function setDownloadProgress(index, totalFiles, title, written, totalBytes) {
-  const progress = totalBytes > 0 ? Math.round((written / totalBytes) * 100) : null;
-  // 缺少 Content-Length 时不得把当前文件进度画成假 100%，按已完成文件数与进行中偏移展示真实状态。
-  const currentProgress = totalBytes > 0
-    ? written
-    : Math.min(index + (written > 0 ? 0.5 : 0), Math.max(0, totalFiles - 0.05));
-  const totalProgress = totalBytes > 0 ? totalBytes : Math.max(1, totalFiles);
-  setProgressVisual(
-    currentProgress,
-    totalProgress,
-    `下载 ${index + 1}/${totalFiles}`,
-    progress === null ? formatBytes(written) : `${progress}%`
-  );
-  const pctSuffix = progress === null ? (written ? ` · ${formatBytes(written)}` : "") : ` · ${progress}%`;
-  lastBusyText = `下载 ${index + 1}/${totalFiles}${pctSuffix}`;
+function setBatchDownloadProgress(inFlight, completedCount, totalFiles, forceSync = false) {
+  const safeTotal = Math.max(1, totalFiles);
+  const activeCount = inFlight.size;
+  let currentProgress = completedCount;
+  let totalProgress = safeTotal;
+  let label;
+  let valueLabel;
+  let statusText;
+
+  if (activeCount === 1) {
+    const [only] = inFlight.values();
+    const knownTotal = Number.isFinite(only.total) && only.total > 0 ? only.total : 0;
+    const progress = knownTotal > 0 ? Math.min(100, Math.round((only.written / knownTotal) * 100)) : null;
+    // 缺少 Content-Length 时不得把当前文件进度画成假 100%，按已完成文件数与进行中偏移展示真实状态。
+    if (knownTotal > 0 && totalFiles === 1) {
+      currentProgress = only.written;
+      totalProgress = knownTotal;
+    } else {
+      const fractional = knownTotal > 0
+        ? Math.min(1, only.written / knownTotal)
+        : (only.written > 0 ? 0.5 : 0);
+      currentProgress = Math.min(completedCount + fractional, Math.max(0, safeTotal - 0.05));
+    }
+    const pctSuffix = progress === null ? (only.written ? ` · ${formatBytes(only.written)}` : "") : ` · ${progress}%`;
+    label = `正在下载 1 项（已完成 ${completedCount}/${totalFiles}）`;
+    valueLabel = progress === null ? (only.written ? formatBytes(only.written) : `${completedCount}/${totalFiles}`) : `${progress}%`;
+    statusText = `${label} · ${only.title}${pctSuffix} · 侧栏任务进行中`;
+  } else if (activeCount > 1) {
+    let inFlightFraction = 0;
+    for (const entry of inFlight.values()) {
+      if (entry.total > 0) inFlightFraction += Math.min(1, entry.written / entry.total);
+      else if (entry.written > 0) inFlightFraction += 0.5;
+    }
+    currentProgress = Math.min(completedCount + inFlightFraction, Math.max(0, safeTotal - 0.05));
+    label = `正在下载 ${activeCount} 项（已完成 ${completedCount}/${totalFiles}）`;
+    valueLabel = `${completedCount} / ${totalFiles}`;
+    statusText = `${label} · 侧栏任务进行中`;
+  } else {
+    label = `正在下载（已完成 ${completedCount}/${totalFiles}）`;
+    valueLabel = `${completedCount} / ${totalFiles}`;
+    statusText = `${label} · 侧栏任务进行中`;
+  }
+
+  setProgressVisual(currentProgress, totalProgress, label, valueLabel);
+  lastBusyText = label;
   lastProgressState = {
     current: currentProgress,
     total: totalProgress,
-    label: lastBusyText
+    label
   };
   if (elements["scan-status"]) {
-    elements["scan-status"].textContent = `下载 ${index + 1}/${totalFiles}：${title}${pctSuffix} · 侧栏任务进行中`;
+    elements["scan-status"].textContent = statusText;
   }
-  // 单文件刚开始写入时立即同步一次，后续高频字节进度节流同步，降低 storage.local 写入压力。
-  scheduleDirSummarySync(written === 0);
+  // 任务数量切换时立即同步一次，字节写入高频进度走节流，降低 storage.local 写入压力。
+  scheduleDirSummarySync(forceSync);
 }
 
 function showToast(message, level = "info") {
