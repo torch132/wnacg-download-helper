@@ -395,9 +395,10 @@ test("浮窗与侧栏批量下载共用按主机限流与有限退避调度模�
   assert.match(background, /from "\.\/download-throttle\.js"/);
   assert.match(background, /floatingZipScheduler\.run\(/);
   assert.match(background, /requestServer1DownloadUrl\(/);
-  assert.match(app, /const BATCH_DOWNLOAD_CONCURRENCY = 2;/);
+  assert.match(app, /const BATCH_DOWNLOAD_CONCURRENCY = 3;/);
   assert.match(app, /from "\.\/download-throttle\.js"/);
   assert.match(app, /panelZipScheduler\.run\(/);
+  assert.match(app, /requestServer1DownloadUrl\(/);
   assert.match(throttle, /export const DEFAULT_MAX_PER_HOST = 1;/);
   assert.match(throttle, /export const DEFAULT_HOST_COOLDOWN_MS = 400;/);
   assert.match(throttle, /export const SERVER1_MAX_PER_HOST = 3;/);

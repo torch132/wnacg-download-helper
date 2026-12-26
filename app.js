@@ -6,15 +6,16 @@ import {
   isAllowedDownloadUrl,
   isSameVersionEquivalentUpdate,
   parseDownloadPageHtml,
+  parseServer1ConfigText,
   reconcileEquivalentChapterUpdates,
   splitTitleTags,
   transitionUpdate
 } from "./core.js";
 import {
   createHostDownloadScheduler,
-  createRetryableZipError,
-  formatZipHttpError,
-  isRetryableHttpStatus
+  isPreWriteFallbackError,
+  openValidatedZipStream,
+  requestServer1DownloadUrl
 } from "./download-throttle.js";
 import {
   chooseDirectory,
@@ -52,7 +53,7 @@ import {
 
 const DIR_SUMMARY_THROTTLE_MS = 150;
 const NATIVE_STATUS_MESSAGE = "WNACG_NATIVE_STATUS";
-const BATCH_DOWNLOAD_CONCURRENCY = 2;
+const BATCH_DOWNLOAD_CONCURRENCY = 3;
 const panelZipScheduler = createHostDownloadScheduler();
 
 let state;
@@ -1705,6 +1706,9 @@ async function downloadRecords(recordKeys) {
     try {
       let zipUrl = activeRecord.zipUrl;
       let nextDownloadPageUrl = activeRecord.downloadPageUrl;
+      let server1FileKey = activeRecord.server1FileKey || null;
+      let server1WorkerApi = activeRecord.server1WorkerApi || null;
+      let server1FileName = activeRecord.server1FileName || null;
       if (activeRecord.isCollection) {
         const sourceAid = String(activeRecord.sourceAid);
         if (!refreshedCollections.has(sourceAid)) {
@@ -1723,6 +1727,9 @@ async function downloadRecords(recordKeys) {
         }
         zipUrl = currentItem.zipUrl;
         nextDownloadPageUrl = currentItem.downloadPageUrl;
+        server1FileKey = currentItem.server1FileKey || null;
+        server1WorkerApi = currentItem.server1WorkerApi || null;
+        server1FileName = currentItem.server1FileName || null;
       }
       if (zipUrl && !isAllowedDownloadUrl(zipUrl)) {
         throw new WnacgParseError("记录中的合集下载地址不受信任，请重新扫描。");
@@ -1732,29 +1739,56 @@ async function downloadRecords(recordKeys) {
         zipUrl = parseDownloadPageHtml(downloadHtml, {
           baseUrl: nextDownloadPageUrl
         });
+        const server1Config = parseServer1ConfigText(downloadHtml);
+        if (server1Config.server1FileKey) {
+          server1FileKey = server1Config.server1FileKey;
+          server1WorkerApi = server1Config.server1WorkerApi;
+          server1FileName = server1Config.server1FileName;
+        }
       }
       const expectedReplacement = activeRecord.replacement;
       const replacementRootHandle = expectedReplacement?.source === "library" ? libraryHandle
         : expectedReplacement?.source === "save" ? directoryHandle : null;
 
-      // 将 ZIP 请求与完整流式读盘纳入按主机单并发槽位与 503/429 有限退避保护，
-      // 直到响应流彻底关闭才释放主机槽位并进入冷却，避免撞上同主机连接上限。
-      const { written, replacement, replacementCleanupError } = await panelZipScheduler.run(
-        zipUrl,
+      // 将 ZIP 请求与完整流式读盘纳入共享按主机调度器：
+      // - *.wcdn.date（Server 1）：3 路真并发、0ms 冷却，写前失败自动无缝降级 Server 2；
+      // - *.wn01.download（Server 2）：1 路单主机连接 + 400ms 冷却 + 写前 503/429 最多 2 次退避重试；
+      // - 一旦校验完 PK\x03\x04 进入写盘阶段后中途断流，绝不重试或降级二次落盘。
+      const writeFromZipUrl = async (targetUrl, { isServer1 }) => panelZipScheduler.run(
+        targetUrl,
         async ({ host }) => {
-          const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
-          if (!response.ok) {
-            const retryAfter = response.headers?.get?.("retry-after") ?? null;
-            await response.body?.cancel?.().catch(() => {});
-            const message = formatZipHttpError(response.status, host);
-            if (isRetryableHttpStatus(response.status)) {
-              throw createRetryableZipError({ message, retryAfter, status: response.status, host });
+          const { response, reader, initialChunks } = await openValidatedZipStream(targetUrl, {
+            host,
+            allowFallback: isServer1,
+            allowRetry: !isServer1
+          });
+          const replayBody = new ReadableStream({
+            start(controller) {
+              for (const chunk of initialChunks) controller.enqueue(chunk);
+            },
+            async pull(controller) {
+              const { done, value } = await reader.read();
+              if (done) {
+                try { reader.releaseLock(); } catch {}
+                controller.close();
+              } else {
+                controller.enqueue(value);
+              }
+            },
+            async cancel(reason) {
+              try { reader.releaseLock(); } catch {}
+              await response.body?.cancel?.(reason).catch(() => {});
             }
-            throw new Error(message);
-          }
+          });
+          const replayResponse = {
+            ok: response.ok,
+            status: response.status,
+            headers: response.headers,
+            body: replayBody
+          };
 
           // 按 comicName 串行保护“洗版实盘重扫 + 文件名分配 + 建档写盘 + 旧档核验删除”临界区，
-          // 防止同一漫画多话跨子域并发写盘时出现重名竞态或洗版校验失准。
+          // 防止同一漫画多话并发写盘时出现重名竞态或洗版校验失准。
           return runComicWriteSerial(
             activeRecord.comicName,
             async () => {
@@ -1784,7 +1818,7 @@ async function downloadRecords(recordKeys) {
                   comicName: activeRecord.comicName,
                   title: activeRecord.title,
                   aid: activeRecord.aid,
-                  response,
+                  response: replayResponse,
                   onProgress: ({ written: bytes, total }) => {
                     const entry = inFlight.get(activeKey);
                     if (!entry) return;
@@ -1801,13 +1835,35 @@ async function downloadRecords(recordKeys) {
                     : null;
                 return { written: saved, replacement: resolvedReplacement, replacementCleanupError: cleanupError };
               } catch (error) {
+                try { reader.releaseLock(); } catch {}
                 await response.body?.cancel?.().catch(() => {});
                 throw error;
               }
             }
           );
-        }
+        },
+        isServer1 ? { maxRetries: 0 } : {}
       );
+
+      let downloadResult = null;
+      if (server1FileKey) {
+        const signed = await requestServer1DownloadUrl({
+          fileKey: server1FileKey,
+          fileName: server1FileName || `${activeRecord.title}.zip`,
+          workerApi: server1WorkerApi
+        });
+        if (signed.ok) {
+          try {
+            downloadResult = await writeFromZipUrl(signed.url, { isServer1: true });
+          } catch (error) {
+            if (!isPreWriteFallbackError(error)) throw error;
+          }
+        }
+      }
+      if (!downloadResult) {
+        downloadResult = await writeFromZipUrl(zipUrl, { isServer1: false });
+      }
+      const { written, replacement, replacementCleanupError } = downloadResult;
 
       const finishedAt = new Date().toISOString();
       const downloadedPatch = {

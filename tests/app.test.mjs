@@ -369,9 +369,9 @@ async function createSidePanelEnv({
       return req;
     }
   };
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
     visits.push(String(url));
-    if (mockFetch) return mockFetch(String(url));
+    if (mockFetch) return mockFetch(String(url), init);
     return new Response(VALID_ZIP, {
       headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
     });
@@ -1770,7 +1770,7 @@ test("侧栏在外置盘判定失败时展示助手返回的真实原因，而�
   }
 });
 
-test("侧栏批量下载同主机活跃 ZIP 连接峰值严格为 1 且遵守 400ms 冷却，外层 2 路并发提前预取下载页", async () => {
+test("侧栏批量下载同主机 Server 2 活跃 ZIP 连接峰值严格为 1 且遵守 400ms 冷却，外层 3 路并发提前预取下载页", async () => {
   const aids = ["701", "702", "703", "704"];
   let fakeNow = 20_000;
   const sleeps = [];
@@ -1831,25 +1831,25 @@ test("侧栏批量下载同主机活跃 ZIP 连接峰值严格为 1 且遵守 40
   });
   try {
     const dlPromise = env.id("download-selected-btn").fire("click");
-    for (let i = 0; i < 80 && pageGates.size < 2; i += 1) await setImmediate();
-    assert.equal(peakPageFetches, 2, "外层 2 路并发应同时预取前 2 章下载页 HTML");
+    for (let i = 0; i < 80 && pageGates.size < 3; i += 1) await setImmediate();
+    assert.equal(peakPageFetches, 3, "外层 3 路并发应同时预取前 3 章下载页 HTML");
 
     pageGates.get("701").resolve();
     pageGates.get("702").resolve();
+    pageGates.get("703").resolve();
     for (let i = 0; i < 80 && zipGates.size < 1; i += 1) await setImmediate();
     await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(zipGates.size, 1, "同主机只应放行第 1 条 ZIP 连接");
     assert.equal(activeZipFetches, 1);
 
     zipGates.get("701").resolve();
-    for (let i = 0; i < 80 && (!zipGates.has("702") || !pageGates.has("703")); i += 1) await setImmediate();
+    for (let i = 0; i < 80 && (!zipGates.has("702") || !pageGates.has("704")); i += 1) await setImmediate();
     assert.equal(peakZipFetches, 1, "同主机活跃 ZIP 连接峰值必须严格为 1");
 
-    pageGates.get("703").resolve();
-    zipGates.get("702").resolve();
-    for (let i = 0; i < 80 && (!zipGates.has("703") || !pageGates.has("704")); i += 1) await setImmediate();
-
     pageGates.get("704").resolve();
+    zipGates.get("702").resolve();
+    for (let i = 0; i < 80 && !zipGates.has("703"); i += 1) await setImmediate();
+
     zipGates.get("703").resolve();
     for (let i = 0; i < 80 && !zipGates.has("704"); i += 1) await setImmediate();
     zipGates.get("704").resolve();
@@ -1866,7 +1866,7 @@ test("侧栏批量下载同主机活跃 ZIP 连接峰值严格为 1 且遵守 40
   }
 });
 
-test("侧栏批量下载跨子域 5 项峰值并发实证为 2，锁内标 downloading 并汇总多任务进度", async () => {
+test("侧栏批量下载跨两个 Server 2 子域 5 项活跃连接峰值为 2，锁内标 downloading 并汇总多任务进度", async () => {
   const aids = ["711", "712", "713", "714", "715"];
   const gates = new Map();
   let activeFetches = 0;
@@ -1901,21 +1901,21 @@ test("侧栏批量下载跨子域 5 项峰值并发实证为 2，锁内标 downl
     for (let i = 0; i < 80 && gates.size < 2; i += 1) await setImmediate();
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    assert.equal(gates.size, 2, "侧栏跨子域首批应并发启动 2 项下载");
+    assert.equal(gates.size, 2, "跨 dl1/dl2 两个 Server 2 子域首批应并发启动 2 项 ZIP 请求");
     assert.equal(activeFetches, 2, "在途跨子域 fetch 并发数应严格为 2");
     assert.equal(peakFetches, 2);
     assert.equal(
       env.state().updates.filter((u) => u.status === "downloading").length,
-      2,
-      "2 个在途任务均应在状态中标为 downloading"
+      3,
+      "外层 3 路 worker 应在锁内领取 3 个在途任务"
     );
-    assert.equal(env.id("scan-progress-label").textContent, "正在下载 2 项（已完成 0/5）");
-    assert.match(env.id("scan-status").textContent, /正在下载 2 项（已完成 0\/5）/);
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 0/5）");
+    assert.match(env.id("scan-status").textContent, /正在下载 3 项（已完成 0\/5）/);
 
     gates.get("711").resolve();
     for (let i = 0; i < 80 && !gates.has("713"); i += 1) await setImmediate();
     assert.equal(gates.has("713"), true, "完成 1 项后应补位第 3 项");
-    assert.equal(env.id("scan-progress-label").textContent, "正在下载 2 项（已完成 1/5）");
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 1/5）");
 
     gates.get("712").resolve();
     for (let i = 0; i < 80 && !gates.has("714"); i += 1) await setImmediate();
@@ -2104,6 +2104,264 @@ test("侧栏同 comicName 写盘与洗版临界区严格串行：防重名覆盖
     assert.ok(savedNames.some((n) => /1話 \[aid-80[12]\]\.zip$/u.test(n)), "同标题第二话应安全分配独立 aid 文件名");
     assert.equal(libFiles.has(old3Name), false, "3話旧普通版应已安全删除");
     assert.equal(libFiles.has(old4Name), false, "4話旧普通版应已安全删除");
+  } finally {
+    setDownloadThrottleTestOverrides(null);
+    env.cleanup();
+  }
+});
+
+function makeServer1DownloadHtml(aid, title, {
+  host = DL_HOST,
+  workerApi = "https://d1.wcdn.date/api/generate-link",
+  fileKey = `down/${aid}/${aid}.zip`,
+  fileName = `${title}.zip`
+} = {}) {
+  return `<!doctype html><title>${title}.zip 下載</title>
+    <a class="ads" href="${host}/${aid}.zip">备用下载</a>
+    <script>
+      const CONFIG = {
+        WORKER_API: ${JSON.stringify(workerApi)},
+        FILE_KEY: ${JSON.stringify(fileKey)},
+        FILE_NAME: ${JSON.stringify(fileName)}
+      };
+    </script>`;
+}
+
+test("侧栏批量下载 Server 1 5 项峰值并发实证为 3，同漫画写盘仍严格串行", async () => {
+  const comicName = "侧栏S1并发漫";
+  const aids = ["901", "902", "903", "904", "905"];
+  const savedFiles = new Map();
+  let activeWrites = 0;
+  let peakWrites = 0;
+  const baseSaveFolder = makeMemoryFolder(savedFiles);
+  const instrumentedSaveFolder = {
+    async getFileHandle(name, opts) {
+      const handle = await baseSaveFolder.getFileHandle(name, opts);
+      const origCreateWritable = handle.createWritable.bind(handle);
+      return {
+        ...handle,
+        async createWritable() {
+          activeWrites += 1;
+          peakWrites = Math.max(peakWrites, activeWrites);
+          const writable = await origCreateWritable();
+          return {
+            async write(bytes) {
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              return writable.write(bytes);
+            },
+            async close() {
+              try { return await writable.close(); } finally { activeWrites -= 1; }
+            },
+            async abort() {
+              try { return await writable.abort(); } finally { activeWrites -= 1; }
+            }
+          };
+        }
+      };
+    },
+    values: () => baseSaveFolder.values(),
+    removeEntry: (name) => baseSaveFolder.removeEntry(name)
+  };
+  const saveRoot = makeRootDir("保存目录", new Map([[comicName, instrumentedSaveFolder]]));
+
+  const s1Gates = new Map();
+  let activeS1 = 0;
+  let peakS1 = 0;
+  let s2Calls = 0;
+
+  const env = await createSidePanelEnv({
+    saveRoot,
+    initial: {
+      updates: aids.map((aid) => makeChapter(aid, {
+        comicName,
+        title: `${comicName} ${aid}話`,
+        zipUrl: null,
+        downloadPageUrl: `${SITE}/download-index-aid-${aid}.html`,
+        status: "pending",
+        selected: true
+      }))
+    },
+    mockFetch: async (url, init) => {
+      const pageMatch = url.match(/download-index-aid-(\d+)\.html/u);
+      if (pageMatch) {
+        const aid = pageMatch[1];
+        return new Response(makeServer1DownloadHtml(aid, `${comicName} ${aid}話`), { status: 200 });
+      }
+      if (url.includes("act=permission")) {
+        return new Response(JSON.stringify({ allowed: true, msg: "" }), { status: 200 });
+      }
+      if (url === "https://d1.wcdn.date/api/generate-link") {
+        const body = JSON.parse(init.body);
+        const aid = body.file_key.match(/down\/(\d+)\//u)[1];
+        return new Response(JSON.stringify({
+          success: true,
+          url: `https://d1.wcdn.date/download?key=${encodeURIComponent(body.file_key)}&expiry=999999&sign=sig${aid}`
+        }), { status: 200 });
+      }
+      if (url.startsWith("https://d1.wcdn.date/download?")) {
+        const aid = new URL(url).searchParams.get("key").match(/down\/(\d+)\//u)[1];
+        activeS1 += 1;
+        peakS1 = Math.max(peakS1, activeS1);
+        const gate = Promise.withResolvers();
+        s1Gates.set(aid, gate);
+        await gate.promise;
+        activeS1 -= 1;
+        return new Response(VALID_ZIP, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+        });
+      }
+      if (url.includes("wn01.download")) s2Calls += 1;
+      return new Response("", { status: 404 });
+    }
+  });
+
+  try {
+    const dlPromise = env.id("download-selected-btn").fire("click");
+    for (let i = 0; i < 80 && s1Gates.size < 3; i += 1) await setImmediate();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(activeS1, 3, "侧栏 Server 1 首批应同时拉取 3 个 d1.wcdn.date 直链");
+    assert.equal(peakS1, 3);
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 0/5）");
+
+    s1Gates.get("901").resolve();
+    for (let i = 0; i < 100 && !s1Gates.has("904"); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(s1Gates.has("904"), true, "释放 1 槽位后第 4 项应补位");
+    s1Gates.get("902").resolve();
+    for (let i = 0; i < 100 && !s1Gates.has("905"); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(s1Gates.has("905"), true, "释放第 2 个槽位后第 5 项应补位");
+    s1Gates.get("903").resolve();
+    s1Gates.get("904").resolve();
+    s1Gates.get("905").resolve();
+
+    await dlPromise;
+    await env.flush();
+
+    assert.equal(peakS1, 3, "侧栏 Server 1 峰值并发必须实证为 3");
+    assert.equal(peakWrites, 1, "同漫画名写盘临界区峰值并发必须严格为 1");
+    assert.equal(s2Calls, 0, "Server 1 全部成功时不应回退 Server 2");
+    assert.equal(savedFiles.size, 5);
+    assert.equal(env.state().updates.filter((u) => u.status === "downloaded").length, 5);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("侧栏批量下载 Server 1 各类写前失败均自动无缝降级 Server 2 且单主机严格限流为 1，写中已开流断流绝不重试不降级", async () => {
+  // 911: 缺 fileKey; 912: permission allowed:false; 913: generate-link 失败;
+  // 914: Server 1 写前 HTTP 503; 915: Server 1 非 ZIP 首包; 916: Server 1 写中已过 PK\x03\x04 后断流
+  const aids = ["911", "912", "913", "914", "915", "916"];
+  let activeS2 = 0;
+  let peakS2 = 0;
+  let permCalls = 0;
+  const s2Fetched = [];
+  let s1Attempt916 = 0;
+  const sleeps = [];
+
+  setDownloadThrottleTestOverrides({
+    sleep: async (ms) => { sleeps.push(ms); }
+  });
+
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: aids.map((aid) => makeChapter(aid, {
+        comicName: "侧栏降级漫画",
+        title: `侧栏降级漫画 ${aid}話`,
+        zipUrl: null,
+        downloadPageUrl: `${SITE}/download-index-aid-${aid}.html`,
+        status: "pending",
+        selected: true
+      }))
+    },
+    mockFetch: async (url, init) => {
+      const pageMatch = url.match(/download-index-aid-(\d+)\.html/u);
+      if (pageMatch) {
+        const aid = pageMatch[1];
+        if (aid === "911") {
+          return new Response(`<a class="ads" href="${DL_HOST}/${aid}.zip">备用下载</a>`, { status: 200 });
+        }
+        return new Response(makeServer1DownloadHtml(aid, `侧栏降级漫画 ${aid}話`), { status: 200 });
+      }
+      if (url.includes("act=permission")) {
+        permCalls += 1;
+        if (permCalls === 1) {
+          return new Response(JSON.stringify({ allowed: false, msg: "今日额度用尽" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ allowed: true, msg: "" }), { status: 200 });
+      }
+      if (url === "https://d1.wcdn.date/api/generate-link") {
+        const body = JSON.parse(init.body);
+        const aid = body.file_key.match(/down\/(\d+)\//u)[1];
+        if (aid === "913") {
+          return new Response(JSON.stringify({ success: false, msg: "Worker 不可用" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          success: true,
+          url: `https://d1.wcdn.date/download?key=${encodeURIComponent(body.file_key)}&sign=sig${aid}`
+        }), { status: 200 });
+      }
+      if (url.startsWith("https://d1.wcdn.date/download?")) {
+        const aid = new URL(url).searchParams.get("key").match(/down\/(\d+)\//u)[1];
+        if (aid === "914") return new Response("503", { status: 503 });
+        if (aid === "915") {
+          return new Response(new Uint8Array([0x3c, 0x68, 0x74, 0x6d, 0x6c]), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" }
+          });
+        }
+        if (aid === "916") {
+          s1Attempt916 += 1;
+          let sent = false;
+          const brokenStream = new ReadableStream({
+            pull(controller) {
+              if (!sent) {
+                sent = true;
+                controller.enqueue(VALID_ZIP.subarray(0, 12));
+                return;
+              }
+              controller.error(new Error("侧栏 Server 1 写中连接重置"));
+            }
+          });
+          return new Response(brokenStream, {
+            status: 200,
+            headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+          });
+        }
+      }
+      const s2Match = url.match(/dl1\.wn01\.download\/(\d+)\.zip/u);
+      if (s2Match) {
+        const aid = s2Match[1];
+        activeS2 += 1;
+        peakS2 = Math.max(peakS2, activeS2);
+        s2Fetched.push(aid);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        activeS2 -= 1;
+        return new Response(VALID_ZIP, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+        });
+      }
+      return new Response("", { status: 404 });
+    }
+  });
+
+  try {
+    await env.id("download-selected-btn").fire("click");
+    await env.flush();
+
+    assert.equal(peakS2, 1, "降级至 dl1.wn01.download 时同主机峰值并发必须严格受限于 1");
+    assert.deepEqual(s2Fetched.sort(), ["911", "912", "913", "914", "915"], "5 种写前失败均应自动无缝降级到 Server 2，916 写中失败绝不降级");
+    assert.equal(s1Attempt916, 1, "916 Server 1 写中失败绝不可重试");
+    assert.ok(sleeps.length >= 4 && sleeps.every((ms) => ms > 0 && ms <= 400), "降级 Server 2 应保留 400ms 同主机冷却");
+
+    for (const aid of ["911", "912", "913", "914", "915"]) {
+      const rec = env.state().updates.find((u) => u.aid === aid);
+      assert.equal(rec.status, "downloaded", `${aid} 降级 Server 2 后应成功完成`);
+    }
+    const rec916 = env.state().updates.find((u) => u.aid === "916");
+    assert.equal(rec916.status, "failed");
+    assert.match(rec916.error, /侧栏 Server 1 写中连接重置/);
   } finally {
     setDownloadThrottleTestOverrides(null);
     env.cleanup();
