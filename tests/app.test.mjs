@@ -4,11 +4,13 @@ import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import { createMockLocks } from "./helpers/mock-locks.mjs";
 import { SimpleDOMParser } from "./helpers/simple-dom-parser.mjs";
+import { setDownloadThrottleTestOverrides } from "../download-throttle.js";
 
 const APP_HTML = await readFile(new URL("../app.html", import.meta.url), "utf8");
 const STORAGE_KEY = "wnacgStateV1";
 const SITE = "https://www.wnacg.com";
 const DL_HOST = "https://dl1.wn01.download";
+const DL_HOST_2 = "https://dl2.wn01.download";
 const VALID_ZIP = Buffer.from(
   "504b0304140000000000000021000000000000000000000000000100000061" +
   "504b010214001400000000000000210000000000000000000000000001000000000000000000000000000000000061" +
@@ -1768,17 +1770,114 @@ test("侧栏在外置盘判定失败时展示助手返回的真实原因，而�
   }
 });
 
-test("侧栏批量下载 5 项峰值并发实证为 3，锁内标 downloading 并汇总多任务进度", async () => {
-  const aids = ["701", "702", "703", "704", "705"];
+test("侧栏批量下载同主机活跃 ZIP 连接峰值严格为 1 且遵守 400ms 冷却，外层 2 路并发提前预取下载页", async () => {
+  const aids = ["701", "702", "703", "704"];
+  let fakeNow = 20_000;
+  const sleeps = [];
+  const pageGates = new Map();
+  const zipGates = new Map();
+  let activePageFetches = 0;
+  let peakPageFetches = 0;
+  let activeZipFetches = 0;
+  let peakZipFetches = 0;
+
+  setDownloadThrottleTestOverrides({
+    now: () => fakeNow,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      fakeNow += ms;
+    }
+  });
+
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: aids.map((aid) => makeChapter(aid, {
+        comicName: "同主机漫画",
+        title: `同主机漫画 ${aid}話`,
+        zipUrl: null,
+        downloadPageUrl: `${SITE}/download-index-aid-${aid}.html`,
+        status: "pending",
+        selected: true
+      }))
+    },
+    mockFetch: async (url) => {
+      const pageMatch = url.match(/download-index-aid-(\d+)\.html/u);
+      if (pageMatch) {
+        const aid = pageMatch[1];
+        activePageFetches += 1;
+        peakPageFetches = Math.max(peakPageFetches, activePageFetches);
+        const gate = Promise.withResolvers();
+        pageGates.set(aid, gate);
+        await gate.promise;
+        activePageFetches -= 1;
+        return new Response(`<a class="ads" href="${DL_HOST}/${aid}.zip">备用下载</a>`, { status: 200 });
+      }
+      const zipMatch = url.match(/\/(\d+)\.zip/u);
+      if (zipMatch) {
+        const aid = zipMatch[1];
+        activeZipFetches += 1;
+        peakZipFetches = Math.max(peakZipFetches, activeZipFetches);
+        const gate = Promise.withResolvers();
+        zipGates.set(aid, gate);
+        await gate.promise;
+        activeZipFetches -= 1;
+        return new Response(VALID_ZIP, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+        });
+      }
+      return new Response("", { status: 404 });
+    }
+  });
+  try {
+    const dlPromise = env.id("download-selected-btn").fire("click");
+    for (let i = 0; i < 80 && pageGates.size < 2; i += 1) await setImmediate();
+    assert.equal(peakPageFetches, 2, "外层 2 路并发应同时预取前 2 章下载页 HTML");
+
+    pageGates.get("701").resolve();
+    pageGates.get("702").resolve();
+    for (let i = 0; i < 80 && zipGates.size < 1; i += 1) await setImmediate();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(zipGates.size, 1, "同主机只应放行第 1 条 ZIP 连接");
+    assert.equal(activeZipFetches, 1);
+
+    zipGates.get("701").resolve();
+    for (let i = 0; i < 80 && (!zipGates.has("702") || !pageGates.has("703")); i += 1) await setImmediate();
+    assert.equal(peakZipFetches, 1, "同主机活跃 ZIP 连接峰值必须严格为 1");
+
+    pageGates.get("703").resolve();
+    zipGates.get("702").resolve();
+    for (let i = 0; i < 80 && (!zipGates.has("703") || !pageGates.has("704")); i += 1) await setImmediate();
+
+    pageGates.get("704").resolve();
+    zipGates.get("703").resolve();
+    for (let i = 0; i < 80 && !zipGates.has("704"); i += 1) await setImmediate();
+    zipGates.get("704").resolve();
+
+    await dlPromise;
+    await env.flush();
+    assert.equal(peakZipFetches, 1, "同主机活跃 ZIP 连接峰值必须严格为 1");
+    assert.deepEqual(sleeps, [400, 400, 400], "同主机相邻 4 条 ZIP 间应执行 3 次 400ms 冷却");
+    assert.equal(env.state().updates.filter((u) => u.status === "downloaded").length, 4);
+    assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
+  } finally {
+    setDownloadThrottleTestOverrides(null);
+    env.cleanup();
+  }
+});
+
+test("侧栏批量下载跨子域 5 项峰值并发实证为 2，锁内标 downloading 并汇总多任务进度", async () => {
+  const aids = ["711", "712", "713", "714", "715"];
   const gates = new Map();
   let activeFetches = 0;
   let peakFetches = 0;
+  setDownloadThrottleTestOverrides({ hostCooldownMs: 0 });
   const env = await createSidePanelEnv({
     initial: {
       updates: aids.map((aid, idx) => makeChapter(aid, {
-        comicName: `并发漫画${(idx % 3) + 1}`,
-        title: `并发漫画${(idx % 3) + 1} ${aid}話`,
-        zipUrl: `${DL_HOST}/${aid}.zip`,
+        comicName: `并发漫画${(idx % 2) + 1}`,
+        title: `并发漫画${(idx % 2) + 1} ${aid}話`,
+        zipUrl: `${idx % 2 === 0 ? DL_HOST : DL_HOST_2}/${aid}.zip`,
         status: "pending",
         selected: true
       }))
@@ -1799,38 +1898,103 @@ test("侧栏批量下载 5 项峰值并发实证为 3，锁内标 downloading �
   });
   try {
     const dlPromise = env.id("download-selected-btn").fire("click");
-    for (let i = 0; i < 80 && gates.size < 3; i += 1) await setImmediate();
+    for (let i = 0; i < 80 && gates.size < 2; i += 1) await setImmediate();
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    assert.equal(gates.size, 3, "侧栏首批应并发启动 3 项下载");
-    assert.equal(activeFetches, 3, "在途 fetch 并发数应严格为 3");
-    assert.equal(peakFetches, 3);
+    assert.equal(gates.size, 2, "侧栏跨子域首批应并发启动 2 项下载");
+    assert.equal(activeFetches, 2, "在途跨子域 fetch 并发数应严格为 2");
+    assert.equal(peakFetches, 2);
     assert.equal(
       env.state().updates.filter((u) => u.status === "downloading").length,
-      3,
-      "3 个在途任务均应在状态中标为 downloading"
+      2,
+      "2 个在途任务均应在状态中标为 downloading"
     );
-    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 0/5）");
-    assert.match(env.id("scan-status").textContent, /正在下载 3 项（已完成 0\/5）/);
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 2 项（已完成 0/5）");
+    assert.match(env.id("scan-status").textContent, /正在下载 2 项（已完成 0\/5）/);
 
-    // 放行第 1 项，确认第 4 项立即补位且进度更新
-    gates.get("701").resolve();
-    for (let i = 0; i < 80 && !gates.has("704"); i += 1) await setImmediate();
-    assert.equal(gates.has("704"), true, "完成 1 项后应补位第 4 项");
-    assert.equal(env.id("scan-progress-label").textContent, "正在下载 3 项（已完成 1/5）");
+    gates.get("711").resolve();
+    for (let i = 0; i < 80 && !gates.has("713"); i += 1) await setImmediate();
+    assert.equal(gates.has("713"), true, "完成 1 项后应补位第 3 项");
+    assert.equal(env.id("scan-progress-label").textContent, "正在下载 2 项（已完成 1/5）");
 
-    gates.get("702").resolve();
-    gates.get("703").resolve();
-    for (let i = 0; i < 80 && !gates.has("705"); i += 1) await setImmediate();
-    gates.get("704").resolve();
-    gates.get("705").resolve();
+    gates.get("712").resolve();
+    for (let i = 0; i < 80 && !gates.has("714"); i += 1) await setImmediate();
+    gates.get("713").resolve();
+    for (let i = 0; i < 80 && !gates.has("715"); i += 1) await setImmediate();
+    gates.get("714").resolve();
+    gates.get("715").resolve();
 
     await dlPromise;
     await env.flush();
-    assert.equal(peakFetches, 3);
+    assert.equal(peakFetches, 2);
     assert.equal(env.state().updates.filter((u) => u.status === "downloaded").length, 5);
     assert.equal(env.storageKey("wnacgDirSummaryV1").busy, false);
   } finally {
+    setDownloadThrottleTestOverrides(null);
+    env.cleanup();
+  }
+});
+
+test("侧栏批量下载遇 503/429 写前按 Retry-After 与 2s->5s 退避重试，3 次失败报主机名，写盘断流绝不重试", async () => {
+  const attempts = new Map();
+  const sleeps = [];
+  setDownloadThrottleTestOverrides({
+    hostCooldownMs: 0,
+    random: () => 0.5,
+    sleep: async (ms) => { sleeps.push(ms); }
+  });
+  const env = await createSidePanelEnv({
+    initial: {
+      updates: [
+        makeChapter("721", { comicName: "退避漫画", title: "退避漫画 1話", zipUrl: `${DL_HOST}/721.zip`, selected: true }),
+        makeChapter("722", { comicName: "退避漫画", title: "退避漫画 2話", zipUrl: `${DL_HOST}/722.zip`, selected: true }),
+        makeChapter("723", { comicName: "退避漫画", title: "退避漫画 3話", zipUrl: `${DL_HOST}/723.zip`, selected: true })
+      ]
+    },
+    mockFetch: async (url) => {
+      const aid = url.match(/\/(\d+)\.zip/u)[1];
+      const count = (attempts.get(aid) || 0) + 1;
+      attempts.set(aid, count);
+      if (aid === "721") {
+        if (count === 1) return new Response("503", { status: 503, headers: { "retry-after": "4" } });
+        if (count === 2) return new Response("429", { status: 429 });
+        return new Response(VALID_ZIP, { status: 200, headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) } });
+      }
+      if (aid === "722") {
+        return new Response("503", { status: 503 });
+      }
+      // 723: 返回 200 并先输出前 10 字节后断流，绝不重试
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(VALID_ZIP.subarray(0, 10));
+          controller.error(new Error("侧栏流读取中断"));
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(VALID_ZIP.length) }
+      });
+    }
+  });
+  try {
+    await env.id("download-selected-btn").fire("click");
+    await env.flush();
+
+    assert.equal(attempts.get("721"), 3, "721 经 2 次重试后应成功");
+    assert.equal(attempts.get("722"), 3, "722 连续 3 次 503 后中止");
+    assert.equal(attempts.get("723"), 1, "723 流式写盘中途断流绝不可重试");
+    assert.deepEqual(sleeps, [4_000, 5_250, 2_250, 5_250]);
+
+    const rec721 = env.state().updates.find((u) => u.aid === "721");
+    const rec722 = env.state().updates.find((u) => u.aid === "722");
+    const rec723 = env.state().updates.find((u) => u.aid === "723");
+    assert.equal(rec721.status, "downloaded");
+    assert.equal(rec722.status, "failed");
+    assert.equal(rec722.error, "ZIP 请求失败（HTTP 503，dl1.wn01.download 并发限流）。");
+    assert.equal(rec723.status, "failed");
+    assert.match(rec723.error, /侧栏流读取中断/);
+  } finally {
+    setDownloadThrottleTestOverrides(null);
     env.cleanup();
   }
 });
@@ -1891,25 +2055,26 @@ test("侧栏同 comicName 写盘与洗版临界区严格串行：防重名覆盖
   let activeFetches = 0;
   let peakFetches = 0;
   const fetchGates = new Map();
+  setDownloadThrottleTestOverrides({ hostCooldownMs: 0 });
   const env = await createSidePanelEnv({
     library,
     saveRoot,
     initial: {
       watches: [{ id: "w-race", prefix: comicName, enabled: true }],
       updates: [
-        // 两条同标题不同 aid：若 chooseAvailableName 与建档未串行，会写到同一文件名导致覆盖
+        // 两条同标题不同 aid 分布在不同子域：允许 2 路网络并发，测试 chooseAvailableName 与写盘临界区是否严格串行
         makeChapter("801", { watchId: "w-race", comicName, title: `${comicName} 1話`, zipUrl: `${DL_HOST}/801.zip`, selected: true }),
-        makeChapter("802", { watchId: "w-race", comicName, title: `${comicName} 1話`, zipUrl: `${DL_HOST}/802.zip`, selected: true }),
+        makeChapter("802", { watchId: "w-race", comicName, title: `${comicName} 1話`, zipUrl: `${DL_HOST_2}/802.zip`, selected: true }),
         // 两条同漫画无修正洗版项
         makeChapter("803", { watchId: "w-race", comicName, title: `${comicName} 3話 [無修正]`, zipUrl: `${DL_HOST}/803.zip`, selected: true }),
-        makeChapter("804", { watchId: "w-race", comicName, title: `${comicName} 4話 [無修正]`, zipUrl: `${DL_HOST}/804.zip`, selected: true })
+        makeChapter("804", { watchId: "w-race", comicName, title: `${comicName} 4話 [無修正]`, zipUrl: `${DL_HOST_2}/804.zip`, selected: true })
       ]
     },
     mockFetch: async (url) => {
       const aid = url.match(/\/(\d+)\.zip/u)[1];
       activeFetches += 1;
       peakFetches = Math.max(peakFetches, activeFetches);
-      if (["801", "802", "803"].includes(aid)) {
+      if (["801", "802"].includes(aid)) {
         const gate = Promise.withResolvers();
         fetchGates.set(aid, gate);
         await gate.promise;
@@ -1923,10 +2088,10 @@ test("侧栏同 comicName 写盘与洗版临界区严格串行：防重名覆盖
   });
   try {
     const dlPromise = env.id("download-selected-btn").fire("click");
-    for (let i = 0; i < 80 && fetchGates.size < 3; i += 1) await setImmediate();
-    assert.equal(peakFetches, 3, "同漫画多话网络 fetch 仍可 3 路并发");
+    for (let i = 0; i < 80 && fetchGates.size < 2; i += 1) await setImmediate();
+    assert.equal(peakFetches, 2, "同漫画多话跨子域网络 fetch 仍可 2 路并发");
 
-    // 同时放行前 3 路，测试同漫画写盘临界区是否严格串行
+    // 同时放行前 2 路，测试同漫画写盘临界区是否严格串行
     for (const gate of fetchGates.values()) gate.resolve();
     await dlPromise;
     await env.flush();
@@ -1940,6 +2105,7 @@ test("侧栏同 comicName 写盘与洗版临界区严格串行：防重名覆盖
     assert.equal(libFiles.has(old3Name), false, "3話旧普通版应已安全删除");
     assert.equal(libFiles.has(old4Name), false, "4話旧普通版应已安全删除");
   } finally {
+    setDownloadThrottleTestOverrides(null);
     env.cleanup();
   }
 });

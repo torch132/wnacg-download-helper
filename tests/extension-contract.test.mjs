@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.25");
+  assert.equal(manifest.version, "1.5.26");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -382,4 +382,21 @@ test("列表卡片高亮标签盒模型对齐 60px/40px 容器边界，末行底
     tokenOuterHeight <= titleLineHeight - 1,
     `高亮标签外盒高度 ${tokenOuterHeight.toFixed(2)}px 必须小于容器行高 ${titleLineHeight}px 并留出至少 1px 安全余量`
   );
+});
+
+test("浮窗与侧栏批量下载共用按主机限流与有限退避调度模块", async () => {
+  const [background, app, throttle] = await Promise.all([
+    read("background.js"),
+    read("app.js"),
+    read("download-throttle.js"),
+  ]);
+  assert.match(background, /const FLOATING_BATCH_CONCURRENCY = 2;/);
+  assert.match(background, /from "\.\/download-throttle\.js"/);
+  assert.match(background, /floatingZipScheduler\.run\(/);
+  assert.match(app, /const BATCH_DOWNLOAD_CONCURRENCY = 2;/);
+  assert.match(app, /from "\.\/download-throttle\.js"/);
+  assert.match(app, /panelZipScheduler\.run\(/);
+  assert.match(throttle, /export const DEFAULT_MAX_PER_HOST = 1;/);
+  assert.match(throttle, /export const DEFAULT_HOST_COOLDOWN_MS = 400;/);
+  assert.match(throttle, /export const DEFAULT_MAX_RETRIES = 2;/);
 });

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createMockLocks } from "./helpers/mock-locks.mjs";
 import { SimpleDOMParser } from "./helpers/simple-dom-parser.mjs";
 import { SESSION_INDEX_KEY, serializeArchiveIndex, withScanLock } from "../session-scan.js";
+import { setDownloadThrottleTestOverrides } from "../download-throttle.js";
 
 function deferred() {
   let resolve;
@@ -18,9 +19,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-function downloadPage(aid, title = `测试漫画 ${aid}話`) {
+function downloadPage(aid, title = `测试漫画 ${aid}話`, host = "dl1.wn01.download") {
   return `<!doctype html><title>${title}.zip 下載 - 紳士漫畫</title>
-    <a class="ads" href="https://dl1.wn01.download/test-${aid}.zip">备用下载</a>`;
+    <a class="ads" href="https://${host}/test-${aid}.zip">备用下载</a>`;
 }
 
 function collectionDownloadPage({ sourceAid, items, total = items.length, limit = 30 }) {
@@ -1846,10 +1847,14 @@ test("浮窗选中批次并发下载，单项失败后继续，完成即写入�
   const env = createEnvironment({
     localState: { watches: [scanWatch], updates: [batchRecord(101), updated, batchRecord(103)] },
     initialSession: session,
-    scanFetch: async (url) => url.includes("download-index")
-      ? new Response(downloadPage(url.match(/(\d+)\.html/u)[1]))
-      : new Response(scanPage(100) +
-          scanPage(102).replace("102話", "102話 [無修正]"))
+    scanFetch: async (url) => {
+      if (url.includes("download-index")) {
+        const aid = url.match(/(\d+)\.html/u)[1];
+        const host = aid === "102" ? "dl2.wn01.download" : "dl1.wn01.download";
+        return new Response(downloadPage(aid, `测试漫画 ${aid}話`, host));
+      }
+      return new Response(scanPage(100) + scanPage(102).replace("102話", "102話 [無修正]"));
+    }
   });
   await importBackground("floating-batch-selected");
   const running = batchMessage(env, ["album:101", "album:102", "album:404"]);
@@ -2261,51 +2266,194 @@ test("Native Host 未安装或未授权时，无缝回退至既有会话索引�
   assert.equal(dlRes.succeeded, 1);
 });
 
-test("浮窗 Chrome Downloads 模式：5 条待下项峰值并发实证为 3 且进度汇总正确", async () => {
-  const aids = [201, 202, 203, 204, 205];
-  const env = createEnvironment({
-    localState: { watches: [scanWatch], updates: aids.map((aid) => batchRecord(aid)) },
-    initialSession: scanSession()
+test("浮窗 Chrome Downloads 模式：同主机活跃连接峰值严格为 1 且遵守 400ms 冷却，外层 2 路并发提前预取下载页", async () => {
+  const aids = [201, 202, 203, 204];
+  let fakeNow = 10_000;
+  const sleeps = [];
+  let activePageFetches = 0;
+  let peakPageFetches = 0;
+  const pageGates = new Map();
+
+  setDownloadThrottleTestOverrides({
+    now: () => fakeNow,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      fakeNow += ms;
+    }
   });
-  await importBackground("floating-chrome-concurrency-3");
+  try {
+    const env = createEnvironment({
+      localState: { watches: [scanWatch], updates: aids.map((aid) => batchRecord(aid)) },
+      initialSession: scanSession(),
+      scanFetch: async (url) => {
+        const match = url.match(/download-index-aid-(\d+)\.html/u);
+        if (match) {
+          const aid = match[1];
+          activePageFetches += 1;
+          peakPageFetches = Math.max(peakPageFetches, activePageFetches);
+          const gate = Promise.withResolvers();
+          pageGates.set(aid, gate);
+          await gate.promise;
+          activePageFetches -= 1;
+          return new Response(downloadPage(aid, `测试漫画 ${aid}話`, "dl1.wn01.download"));
+        }
+        return new Response("<html></html>");
+      }
+    });
+    await importBackground("floating-chrome-same-host-serial");
 
-  const running = batchMessage(env, aids.map((aid) => `album:${aid}`), "selected");
-  // 等待并发池填满 3 路
-  await waitFor(() => env.downloads.size === 3, "Chrome 模式首批应并发启动 3 项");
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.equal(env.downloadCalls, 3, "未完成前不应启动第 4 项");
-  assert.equal(
-    env.local.wnacgStateV1.updates.filter((u) => u.status === "downloading").length,
-    3,
-    "锁内应将 3 个在途记录标为 downloading"
-  );
-  assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 3 项（已完成 0\/5）/);
+    const running = batchMessage(env, aids.map((aid) => `album:${aid}`), "selected");
+    await waitFor(() => pageGates.size === 2, "外层 2 路并发应同时预取前 2 章下载页");
+    assert.equal(peakPageFetches, 2, "下载页预取并发峰值应达到 2");
 
-  let peakInFlight = [...env.downloads.values()].filter((d) => d.state === "in_progress").length;
-  assert.equal(peakInFlight, 3);
+    // 同时放行前两章下载页，验证同主机 dl1.wn01.download 仅启动 1 条活跃 ZIP 下载
+    pageGates.get("201").resolve();
+    pageGates.get("202").resolve();
+    await waitFor(() => env.downloads.size === 1, "同主机只应放行第 1 条 ZIP 下载");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.downloads.size, 1, "第 1 条未完成前绝不能启动第 2 条同主机 ZIP 下载");
+    let peakActiveDownloads = [...env.downloads.values()].filter((d) => d.state === "in_progress").length;
+    assert.equal(peakActiveDownloads, 1);
 
-  // 放行第 1 个 -> 立即补位第 4 个，维持峰值 3
-  await finishFloating(env, 901);
-  await waitFor(() => env.downloads.size === 4, "完成 1 项后应补位启动第 4 项");
-  peakInFlight = Math.max(peakInFlight, [...env.downloads.values()].filter((d) => d.state === "in_progress").length);
-  assert.equal(peakInFlight, 3);
-  assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 3 项（已完成 1\/5）/);
+    // 完成第 1 条 -> 触发 400ms 冷却后立即启动已预取好的第 2 条，同时外层预取第 3 章下载页
+    await finishFloating(env, 901);
+    await waitFor(() => env.downloads.size === 2 && pageGates.has("203"), "第 2 条应进入下载且第 3 章下载页提前预取");
+    peakActiveDownloads = Math.max(peakActiveDownloads, [...env.downloads.values()].filter((d) => d.state === "in_progress").length);
+    assert.equal(peakActiveDownloads, 1);
 
-  // 放行第 2 个 -> 补位第 5 个
-  await finishFloating(env, 902);
-  await waitFor(() => env.downloads.size === 5, "应补位启动第 5 项");
-  // 放行剩余 3 个
-  await finishFloating(env, 903);
-  await finishFloating(env, 904);
-  await finishFloating(env, 905);
+    pageGates.get("203").resolve();
+    await finishFloating(env, 902);
+    await waitFor(() => env.downloads.size === 3 && pageGates.has("204"), "第 3 条应进入下载且第 4 章下载页提前预取");
+    peakActiveDownloads = Math.max(peakActiveDownloads, [...env.downloads.values()].filter((d) => d.state === "in_progress").length);
+    assert.equal(peakActiveDownloads, 1);
 
-  const res = await running;
-  assert.deepEqual(res, { ok: true, succeeded: 5, failed: 0, skipped: 0, hasReplacementNotice: false });
-  assert.equal(env.local.wnacgStateV1.updates.filter((u) => u.status === "downloaded").length, 5);
-  assert.equal(env.local.wnacgDirSummaryV1.busy, false);
+    pageGates.get("204").resolve();
+    await finishFloating(env, 903);
+    await waitFor(() => env.downloads.size === 4, "第 4 条应启动下载");
+    await finishFloating(env, 904);
+
+    const res = await running;
+    assert.deepEqual(res, { ok: true, succeeded: 4, failed: 0, skipped: 0, hasReplacementNotice: false });
+    assert.equal(peakActiveDownloads, 1, "同主机活跃 ZIP 下载峰值必须严格为 1");
+    assert.deepEqual(sleeps, [400, 400, 400], "相邻 4 条同主机 ZIP 间应执行 3 次 400ms 冷却");
+    assert.equal(env.local.wnacgDirSummaryV1.busy, false);
+  } finally {
+    setDownloadThrottleTestOverrides(null);
+  }
 });
 
-test("浮窗 Native Host 模式：5 条待下项峰值并发为 3，下载期间 syncNativeStatus 复用活跃会话且 connectNative 仅调用 1 次", async () => {
+test("浮窗 Chrome Downloads 模式：跨不同子域可实现 2 路并发且进度汇总正确", async () => {
+  const aids = [211, 212, 213, 214];
+  setDownloadThrottleTestOverrides({ hostCooldownMs: 0 });
+  try {
+    const env = createEnvironment({
+      localState: { watches: [scanWatch], updates: aids.map((aid) => batchRecord(aid)) },
+      initialSession: scanSession(),
+      scanFetch: async (url) => {
+        const match = url.match(/download-index-aid-(\d+)\.html/u);
+        if (match) {
+          const aid = Number(match[1]);
+          const host = aid % 2 === 1 ? "dl1.wn01.download" : "dl2.wn01.download";
+          return new Response(downloadPage(String(aid), `测试漫画 ${aid}話`, host));
+        }
+        return new Response("<html></html>");
+      }
+    });
+    await importBackground("floating-chrome-cross-host-concurrency-2");
+
+    const running = batchMessage(env, aids.map((aid) => `album:${aid}`), "selected");
+    await waitFor(() => env.downloads.size === 2, "跨子域首批应并发启动 2 项");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(env.downloadCalls, 2, "外层 2 路并发未完成前不应启动第 3 项");
+    assert.equal(
+      env.local.wnacgStateV1.updates.filter((u) => u.status === "downloading").length,
+      2,
+      "锁内应将 2 个在途记录标为 downloading"
+    );
+    assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 2 项（已完成 0\/4）/);
+
+    let peakInFlight = [...env.downloads.values()].filter((d) => d.state === "in_progress").length;
+    assert.equal(peakInFlight, 2);
+
+    await finishFloating(env, 901);
+    await waitFor(() => env.downloads.size === 3, "完成 1 项后应补位启动第 3 项");
+    peakInFlight = Math.max(peakInFlight, [...env.downloads.values()].filter((d) => d.state === "in_progress").length);
+    assert.equal(peakInFlight, 2);
+    assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 2 项（已完成 1\/4）/);
+
+    await finishFloating(env, 902);
+    await waitFor(() => env.downloads.size === 4, "应补位启动第 4 项");
+    await finishFloating(env, 903);
+    await finishFloating(env, 904);
+
+    const res = await running;
+    assert.deepEqual(res, { ok: true, succeeded: 4, failed: 0, skipped: 0, hasReplacementNotice: false });
+    assert.equal(env.local.wnacgStateV1.updates.filter((u) => u.status === "downloaded").length, 4);
+    assert.equal(env.local.wnacgDirSummaryV1.busy, false);
+  } finally {
+    setDownloadThrottleTestOverrides(null);
+  }
+});
+
+test("浮窗 Chrome Downloads 模式：SERVER_FAILED 写前退避重试恢复、3 次失败附带主机名、已写入字节后绝不重试", async () => {
+  const sleeps = [];
+  setDownloadThrottleTestOverrides({
+    hostCooldownMs: 0,
+    random: () => 0.5,
+    sleep: async (ms) => { sleeps.push(ms); }
+  });
+  try {
+    const env = createEnvironment({
+      localState: {
+        watches: [scanWatch],
+        updates: [batchRecord(221), batchRecord(222), batchRecord(223)]
+      },
+      initialSession: scanSession()
+    });
+    await importBackground("floating-chrome-server-failed-retry");
+
+    // 1. 221: 前 2 次 SERVER_FAILED（未写入有效字节），第 3 次成功恢复
+    const runRecover = batchMessage(env, ["album:221"], "selected");
+    await waitFor(() => env.downloads.has(901), "第 1 次尝试启动");
+    await finishFloating(env, 901, "interrupted", "SERVER_FAILED");
+    await waitFor(() => env.downloads.has(902), "第 1 次重试应启动");
+    await finishFloating(env, 902, "interrupted", "SERVER_FAILED");
+    await waitFor(() => env.downloads.has(903), "第 2 次重试应启动");
+    await finishFloating(env, 903, "complete", null);
+    assert.deepEqual(await runRecover, { ok: true, succeeded: 1, failed: 0, skipped: 0, hasReplacementNotice: false });
+    assert.deepEqual(sleeps, [2_250, 5_250], "两次退避应分别为 2s + 250ms 与 5s + 250ms");
+
+    // 2. 222: 连续 3 次 SERVER_FAILED -> 立刻报错并附带主机名，不再尝试第 4 次
+    sleeps.length = 0;
+    const runFail = batchMessage(env, ["album:222"], "selected");
+    await waitFor(() => env.downloads.has(904), "222 第 1 次尝试");
+    await finishFloating(env, 904, "interrupted", "SERVER_FAILED");
+    await waitFor(() => env.downloads.has(905), "222 第 2 次尝试");
+    await finishFloating(env, 905, "interrupted", "SERVER_FAILED");
+    await waitFor(() => env.downloads.has(906), "222 第 3 次尝试");
+    await finishFloating(env, 906, "interrupted", "SERVER_FAILED");
+    assert.deepEqual(await runFail, { ok: true, succeeded: 0, failed: 1, skipped: 0, hasReplacementNotice: false });
+    assert.equal(env.downloadCalls, 6, "连续 3 次失败后绝不再尝试第 4 次");
+    assert.deepEqual(sleeps, [2_250, 5_250]);
+    const rec222 = env.local.wnacgStateV1.updates.find((u) => u.aid === "222");
+    assert.equal(rec222.status, "failed");
+    assert.match(rec222.error, /dl1\.wn01\.download/);
+
+    // 3. 223: 已收到有效字节 (bytesReceived > 0) 后 SERVER_FAILED -> 绝不重试
+    sleeps.length = 0;
+    const runPartial = batchMessage(env, ["album:223"], "selected");
+    await waitFor(() => env.downloads.has(907), "223 第 1 次尝试");
+    env.downloads.get(907).bytesReceived = 65_536;
+    await finishFloating(env, 907, "interrupted", "SERVER_FAILED");
+    assert.deepEqual(await runPartial, { ok: true, succeeded: 0, failed: 1, skipped: 0, hasReplacementNotice: false });
+    assert.equal(env.downloadCalls, 7, "已写入有效字节后中断绝不可重试");
+    assert.deepEqual(sleeps, []);
+  } finally {
+    setDownloadThrottleTestOverrides(null);
+  }
+});
+
+test("浮窗 Native Host 模式：跨子域峰值并发为 2 且复用活跃会话 ping，同主机严格单并发与 503/429 退避重试", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wnacg-bg-native-conc-"));
   const rootDir = path.join(tmpDir, "韩漫");
   fs.mkdirSync(rootDir, { recursive: true });
@@ -2343,12 +2491,13 @@ test("浮窗 Native Host 模式：5 条待下项峰值并发为 3，下载期间
     return port;
   };
 
-  const aids = [301, 302, 303, 304, 305];
+  const aids = [301, 302, 303, 304];
   const zipByAid = new Map(aids.map((aid) => [String(aid), buildMinimalValidZip(`p-${aid}.jpg`, `zip-body-${aid}`)]));
   let activeFetches = 0;
   let peakFetches = 0;
   const fetchGates = new Map();
 
+  setDownloadThrottleTestOverrides({ hostCooldownMs: 0 });
   try {
     const env = createEnvironment({
       native: { permitted: true, connectNative: lockfSimulatedConnect },
@@ -2362,7 +2511,11 @@ test("浮窗 Native Host 模式：5 条待下项峰值并发为 3，下载期间
       },
       scanFetch: async (url) => {
         const dlMatch = url.match(/download-index-aid-(\d+)\.html/u);
-        if (dlMatch) return new Response(downloadPage(dlMatch[1], `后台漫画 ${dlMatch[1]}話`));
+        if (dlMatch) {
+          const aid = Number(dlMatch[1]);
+          const host = aid % 2 === 1 ? "dl1.wn01.download" : "dl2.wn01.download";
+          return new Response(downloadPage(String(aid), `后台漫画 ${aid}話`, host));
+        }
         const zipMatch = url.match(/test-(\d+)\.zip/u);
         if (zipMatch) {
           const aid = zipMatch[1];
@@ -2381,15 +2534,15 @@ test("浮窗 Native Host 模式：5 条待下项峰值并发为 3，下载期间
         return new Response("<html></html>");
       }
     });
-    await importBackground("floating-native-concurrency-3");
+    await importBackground("floating-native-concurrency-2");
 
     const running = batchMessage(env, aids.map((aid) => `album:${aid}`), "selected");
-    await waitFor(() => fetchGates.size === 3, "Native 模式首批应并发拉取 3 个 ZIP");
+    await waitFor(() => fetchGates.size === 2, "Native 模式跨子域首批应并发拉取 2 个 ZIP");
     await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.equal(activeFetches, 3, "在途 fetch 数量应严格等于 3");
-    assert.equal(peakFetches, 3);
+    assert.equal(activeFetches, 2, "在途跨子域 fetch 数量应严格等于 2");
+    assert.equal(peakFetches, 2);
     assert.equal(connectCount, 1, "批量下载只需打开 1 个 Native Host 连接");
-    assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 3 项（已完成 0\/5）/);
+    assert.match(env.local.wnacgDirSummaryV1.progress.label, /正在下载 2 项（已完成 0\/4）/);
 
     // 关键验证：下载期间切标签页触发 syncNativeStatus / GET_SESSION_SCAN_STATUS，必须复用活跃会话且不误报断连
     const midStatus = await env.message({ type: "WNACG_NATIVE_STATUS" }, { id: "test-ext-id", url: "chrome-extension://test-ext-id/app.html" });
@@ -2403,15 +2556,15 @@ test("浮窗 Native Host 模式：5 条待下项峰值并发为 3，下载期间
     assert.equal(sessionStatus.native.mounted, true);
     assert.equal(connectCount, 1, "下载期间多次状态查询仍只允许累计调用 1 次 connectNative");
 
-    // 放行前 3 个并等待补位拉取剩余 2 个
-    for (const aid of ["301", "302", "303"]) fetchGates.get(aid).resolve();
-    await waitFor(() => fetchGates.has("304") && fetchGates.has("305"), "其余 2 项应依次补位拉取");
+    fetchGates.get("301").resolve();
+    fetchGates.get("302").resolve();
+    await waitFor(() => fetchGates.has("303") && fetchGates.has("304"), "其余 2 项应补位拉取");
+    fetchGates.get("303").resolve();
     fetchGates.get("304").resolve();
-    fetchGates.get("305").resolve();
 
     const dlRes = await running;
-    assert.deepEqual(dlRes, { ok: true, backend: "native", succeeded: 5, failed: 0, skipped: 0, hasReplacementNotice: false });
-    assert.equal(peakFetches, 3);
+    assert.deepEqual(dlRes, { ok: true, backend: "native", succeeded: 4, failed: 0, skipped: 0, hasReplacementNotice: false });
+    assert.equal(peakFetches, 2);
     assert.equal(connectCount, 1);
     assert.equal(activePortOpen, false, "下载结束后应及时关闭活跃 Native 会话");
 
@@ -2425,6 +2578,106 @@ test("浮窗 Native Host 模式：5 条待下项峰值并发为 3，下载期间
     const comicFiles = fs.readdirSync(path.join(rootDir, "后台漫画"));
     assert.equal(comicFiles.some((f) => f.endsWith(".part")), false, "落盘完成后不应残留 .part 文件");
   } finally {
+    setDownloadThrottleTestOverrides(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("浮窗 Native Host 模式：503/429 写前按 Retry-After 与 2s->5s 退避重试，3 次失败报主机名，流式断流绝不重试", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wnacg-bg-native-retry-"));
+  const rootDir = path.join(tmpDir, "韩漫");
+  fs.mkdirSync(rootDir, { recursive: true });
+  const configPath = path.join(tmpDir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    libraryDir: rootDir,
+    saveDir: rootDir,
+    mountPoint: "/",
+    allowedOrigin: "chrome-extension://test-ext-id/"
+  }));
+
+  const okZip = buildMinimalValidZip("ok.jpg", "recovered-zip-body");
+  const attempts = new Map();
+  const sleeps = [];
+  let activeSameHost = 0;
+  let peakSameHost = 0;
+
+  setDownloadThrottleTestOverrides({
+    hostCooldownMs: 0,
+    random: () => 0.4,
+    sleep: async (ms) => { sleeps.push(ms); }
+  });
+
+  try {
+    const env = createEnvironment({
+      native: { permitted: true, connectNative: createRealNativeConnector(configPath) },
+      localState: {
+        version: 1,
+        watches: [{ id: "w1", prefix: "后台漫画", normalizedPrefix: "后台漫画", enabled: true, baselineAid: "100", baselineKind: "series" }],
+        updates: [batchRecord(311), batchRecord(312), batchRecord(313)],
+        quickDownloads: [],
+        activity: [],
+        lastScanAt: null
+      },
+      scanFetch: async (url) => {
+        const dlMatch = url.match(/download-index-aid-(\d+)\.html/u);
+        if (dlMatch) return new Response(downloadPage(dlMatch[1], `后台漫画 ${dlMatch[1]}話`, "dl1.wn01.download"));
+        const zipMatch = url.match(/test-(\d+)\.zip/u);
+        if (zipMatch) {
+          const aid = zipMatch[1];
+          const count = (attempts.get(aid) || 0) + 1;
+          attempts.set(aid, count);
+          activeSameHost += 1;
+          peakSameHost = Math.max(peakSameHost, activeSameHost);
+          try {
+            if (aid === "311") {
+              if (count === 1) return new Response("503", { status: 503, headers: { "retry-after": "3" } });
+              if (count === 2) return new Response("429", { status: 429 });
+              return new Response(okZip, { status: 200, headers: { "content-type": "application/zip", "content-length": String(okZip.length) } });
+            }
+            if (aid === "312") {
+              return new Response("503", { status: 503 });
+            }
+            if (aid === "313") {
+              // 返回 200 且先吐出合法 PK\x03\x04 头字节后中途断流，验证绝不重试
+              const brokenStream = new ReadableStream({
+                start(controller) {
+                  controller.enqueue(okZip.subarray(0, 12));
+                  controller.error(new Error("模拟连接中断"));
+                }
+              });
+              return new Response(brokenStream, {
+                status: 200,
+                headers: { "content-type": "application/zip", "content-length": String(okZip.length) }
+              });
+            }
+          } finally {
+            activeSameHost -= 1;
+          }
+        }
+        return new Response("<html></html>");
+      }
+    });
+    await importBackground("floating-native-retry-503");
+
+    const res = await batchMessage(env, ["album:311", "album:312", "album:313"], "selected");
+    assert.deepEqual(res, { ok: true, backend: "native", succeeded: 1, failed: 2, skipped: 0, hasReplacementNotice: false });
+    assert.equal(peakSameHost, 1, "同主机 dl1.wn01.download 活跃 ZIP 连接峰值必须严格为 1");
+    assert.equal(attempts.get("311"), 3, "311 应在 2 次退避重试后成功");
+    assert.equal(attempts.get("312"), 3, "312 连续 3 次 503 后立刻中止");
+    assert.equal(attempts.get("313"), 1, "313 已返回 200 开始流式写入后断流绝不重试");
+    assert.deepEqual(sleeps, [3_000, 5_200, 2_200, 5_200], "应严格按 Retry-After 与 2s->5s+jitter 退避");
+
+    const rec311 = env.local.wnacgStateV1.updates.find((u) => u.aid === "311");
+    const rec312 = env.local.wnacgStateV1.updates.find((u) => u.aid === "312");
+    const rec313 = env.local.wnacgStateV1.updates.find((u) => u.aid === "313");
+    assert.equal(rec311.status, "downloaded");
+    assert.equal(rec312.status, "failed");
+    assert.equal(rec312.error, "ZIP 请求失败（HTTP 503，dl1.wn01.download 并发限流）。");
+    assert.equal(rec313.status, "failed");
+    assert.match(rec313.error, /模拟连接中断/);
+  } finally {
+    setDownloadThrottleTestOverrides(null);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

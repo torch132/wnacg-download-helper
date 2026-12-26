@@ -11,6 +11,12 @@ import {
   transitionUpdate
 } from "./core.js";
 import {
+  createHostDownloadScheduler,
+  createRetryableZipError,
+  formatZipHttpError,
+  isRetryableHttpStatus
+} from "./download-throttle.js";
+import {
   chooseDirectory,
   chooseLibraryDirectory,
   ensureDirectoryPermission,
@@ -46,7 +52,8 @@ import {
 
 const DIR_SUMMARY_THROTTLE_MS = 150;
 const NATIVE_STATUS_MESSAGE = "WNACG_NATIVE_STATUS";
-const BATCH_DOWNLOAD_CONCURRENCY = 3;
+const BATCH_DOWNLOAD_CONCURRENCY = 2;
+const panelZipScheduler = createHostDownloadScheduler();
 
 let state;
 let directoryHandle = null;
@@ -1726,67 +1733,79 @@ async function downloadRecords(recordKeys) {
           baseUrl: nextDownloadPageUrl
         });
       }
-      const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
-      if (!response.ok) {
-        await response.body?.cancel?.().catch(() => {});
-        throw new Error(`ZIP 请求失败（HTTP ${response.status}）。`);
-      }
-
       const expectedReplacement = activeRecord.replacement;
       const replacementRootHandle = expectedReplacement?.source === "library" ? libraryHandle
         : expectedReplacement?.source === "save" ? directoryHandle : null;
 
-      // 按 comicName 串行保护“洗版实盘重扫 + 文件名分配 + 建档写盘 + 旧档核验删除”临界区，
-      // 防止同一漫画多话并发写盘时出现重名竞态或洗版校验失准。
-      const { written, replacement, replacementCleanupError } = await runComicWriteSerial(
-        activeRecord.comicName,
-        async () => {
-          let resolvedReplacement = null;
-          try {
-            // 从真实目录重新核对唯一旧档，缓存中的候选不能用来授权删除。
-            if (expectedReplacement && replacementRootHandle) {
-              const index = await scanLocalArchiveIndex(
-                replacementRootHandle,
-                [activeRecord.comicName],
-                expectedReplacement.source
-              );
-              const live = findUncensoredReplacement(index, activeRecord.comicName, activeRecord.title);
-              if (
-                live?.relativePath === expectedReplacement.relativePath &&
-                live.size === expectedReplacement.size &&
-                live.lastModified === expectedReplacement.lastModified
-              ) {
-                resolvedReplacement = live;
+      // 将 ZIP 请求与完整流式读盘纳入按主机单并发槽位与 503/429 有限退避保护，
+      // 直到响应流彻底关闭才释放主机槽位并进入冷却，避免撞上同主机连接上限。
+      const { written, replacement, replacementCleanupError } = await panelZipScheduler.run(
+        zipUrl,
+        async ({ host }) => {
+          const response = await fetch(zipUrl, { cache: "no-store", credentials: "omit" });
+          if (!response.ok) {
+            const retryAfter = response.headers?.get?.("retry-after") ?? null;
+            await response.body?.cancel?.().catch(() => {});
+            const message = formatZipHttpError(response.status, host);
+            if (isRetryableHttpStatus(response.status)) {
+              throw createRetryableZipError({ message, retryAfter, status: response.status, host });
+            }
+            throw new Error(message);
+          }
+
+          // 按 comicName 串行保护“洗版实盘重扫 + 文件名分配 + 建档写盘 + 旧档核验删除”临界区，
+          // 防止同一漫画多话跨子域并发写盘时出现重名竞态或洗版校验失准。
+          return runComicWriteSerial(
+            activeRecord.comicName,
+            async () => {
+              let resolvedReplacement = null;
+              try {
+                // 从真实目录重新核对唯一旧档，缓存中的候选不能用来授权删除。
+                if (expectedReplacement && replacementRootHandle) {
+                  const index = await scanLocalArchiveIndex(
+                    replacementRootHandle,
+                    [activeRecord.comicName],
+                    expectedReplacement.source
+                  );
+                  const live = findUncensoredReplacement(index, activeRecord.comicName, activeRecord.title);
+                  if (
+                    live?.relativePath === expectedReplacement.relativePath &&
+                    live.size === expectedReplacement.size &&
+                    live.lastModified === expectedReplacement.lastModified
+                  ) {
+                    resolvedReplacement = live;
+                  }
+                }
+                await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
+                const saved = await writeZipReplacingArchive({
+                  rootHandle: directoryHandle,
+                  replacement: resolvedReplacement,
+                  replacementRootHandle,
+                  comicName: activeRecord.comicName,
+                  title: activeRecord.title,
+                  aid: activeRecord.aid,
+                  response,
+                  onProgress: ({ written: bytes, total }) => {
+                    const entry = inFlight.get(activeKey);
+                    if (!entry) return;
+                    entry.written = bytes;
+                    entry.total = total;
+                    setBatchDownloadProgress(inFlight, completedCount, totalCount, false);
+                  }
+                });
+                await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
+                const cleanupError = saved.replacementCleanupError
+                  ? `旧版 ${resolvedReplacement.relativePath} 未删除：${readableError(saved.replacementCleanupError)}`
+                  : expectedReplacement && !resolvedReplacement
+                    ? `旧版 ${expectedReplacement.relativePath} 未删除：本地文件与检查结果不一致。`
+                    : null;
+                return { written: saved, replacement: resolvedReplacement, replacementCleanupError: cleanupError };
+              } catch (error) {
+                await response.body?.cancel?.().catch(() => {});
+                throw error;
               }
             }
-            await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
-            const saved = await writeZipReplacingArchive({
-              rootHandle: directoryHandle,
-              replacement: resolvedReplacement,
-              replacementRootHandle,
-              comicName: activeRecord.comicName,
-              title: activeRecord.title,
-              aid: activeRecord.aid,
-              response,
-              onProgress: ({ written: bytes, total }) => {
-                const entry = inFlight.get(activeKey);
-                if (!entry) return;
-                entry.written = bytes;
-                entry.total = total;
-                setBatchDownloadProgress(inFlight, completedCount, totalCount, false);
-              }
-            });
-            await invalidateSessionArchive("扩展已修改本地 ZIP，请在侧栏刷新。");
-            const cleanupError = saved.replacementCleanupError
-              ? `旧版 ${resolvedReplacement.relativePath} 未删除：${readableError(saved.replacementCleanupError)}`
-              : expectedReplacement && !resolvedReplacement
-                ? `旧版 ${expectedReplacement.relativePath} 未删除：本地文件与检查结果不一致。`
-                : null;
-            return { written: saved, replacement: resolvedReplacement, replacementCleanupError: cleanupError };
-          } catch (error) {
-            await response.body?.cancel?.().catch(() => {});
-            throw error;
-          }
+          );
         }
       );
 

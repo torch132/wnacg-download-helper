@@ -11,6 +11,13 @@ import {
   sanitizeFileName,
   truncateUtf8
 } from "./core.js";
+import {
+  createHostDownloadScheduler,
+  createRetryableZipError,
+  formatServerFailedError,
+  formatZipHttpError,
+  isRetryableHttpStatus
+} from "./download-throttle.js";
 import { findLocalArchive, findUncensoredReplacement } from "./file-system.js";
 import {
   hasNativeMessagingPermission,
@@ -33,7 +40,8 @@ const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
 const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
 const NATIVE_STATUS = "WNACG_NATIVE_STATUS";
 const NATIVE_PROGRESS_THROTTLE_MS = 180;
-const FLOATING_BATCH_CONCURRENCY = 3;
+const FLOATING_BATCH_CONCURRENCY = 2;
+const floatingZipScheduler = createHostDownloadScheduler();
 
 const ACTIVE_KEY = "wnacgQuickDownloads";
 const FILENAME_PATHS_KEY = "wnacgFilenamePaths";
@@ -1333,108 +1341,131 @@ async function resolveTrustedZipItem(record, manifests) {
 /** 经由 Chrome Service Worker fetch（沿用浏览器/Surge 代理）将 ZIP 流式写入 Native Host。 */
 async function downloadZipViaNative(record, manifests, nativeSession, { replacement, onProgress } = {}) {
   const { aid, item } = await resolveTrustedZipItem(record, manifests);
-  const response = await fetch(item.zipUrl, {
-    cache: "no-store",
-    credentials: "omit"
-  });
-  if (!response.ok) {
-    throw new Error(`ZIP 请求失败（HTTP ${response.status}）。`);
-  }
-  const contentType = (response.headers.get("content-type") || "").toLowerCase();
-  if (contentType && !/(zip|octet-stream)/.test(contentType)) {
-    throw new Error(`下载响应不是 ZIP 文件（${contentType}）。`);
-  }
-  if (!response.body) {
-    throw new Error("浏览器未提供可读取的下载数据流。");
-  }
-
-  const reader = response.body.getReader();
-  const initialChunks = [];
-  let initialBytes = 0;
-  try {
-    while (initialBytes < 4) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value?.byteLength) {
-        initialChunks.push(value);
-        initialBytes += value.byteLength;
+  return floatingZipScheduler.run(item.zipUrl, async ({ host }) => {
+    const response = await fetch(item.zipUrl, {
+      cache: "no-store",
+      credentials: "omit"
+    });
+    if (!response.ok) {
+      const retryAfter = response.headers?.get?.("retry-after") ?? null;
+      await response.body?.cancel?.().catch(() => {});
+      const message = formatZipHttpError(response.status, host);
+      if (isRetryableHttpStatus(response.status)) {
+        throw createRetryableZipError({ message, retryAfter, status: response.status, host });
       }
+      throw new Error(message);
     }
-  } catch (error) {
-    reader.releaseLock();
-    throw error;
-  }
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    if (contentType && !/(zip|octet-stream)/.test(contentType)) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`下载响应不是 ZIP 文件（${contentType}）。`);
+    }
+    if (!response.body) {
+      throw new Error("浏览器未提供可读取的下载数据流。");
+    }
 
-  const header = new Uint8Array(Math.min(initialBytes, 4));
-  let offset = 0;
-  for (const chunk of initialChunks) {
-    const take = Math.min(chunk.byteLength, 4 - offset);
-    header.set(chunk.subarray(0, take), offset);
-    offset += take;
-    if (offset >= 4) break;
-  }
-  if (header.byteLength < 4 || !hasZipLocalFileHeader(header)) {
-    reader.releaseLock();
-    throw new Error("下载内容缺少有效 ZIP 文件头，已停止写入。");
-  }
+    const reader = response.body.getReader();
+    const initialChunks = [];
+    let initialBytes = 0;
+    try {
+      while (initialBytes < 4) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value?.byteLength) {
+          initialChunks.push(value);
+          initialBytes += value.byteLength;
+        }
+      }
 
-  const encoding = (response.headers.get("content-encoding") || "").trim().toLowerCase();
-  const rawLength = Number(response.headers.get("content-length"));
-  const expectedBytes = (!encoding || encoding === "identity") && Number.isSafeInteger(rawLength) && rawLength > 0
-    ? rawLength
-    : null;
+      const header = new Uint8Array(Math.min(initialBytes, 4));
+      let offset = 0;
+      for (const chunk of initialChunks) {
+        const take = Math.min(chunk.byteLength, 4 - offset);
+        header.set(chunk.subarray(0, take), offset);
+        offset += take;
+        if (offset >= 4) break;
+      }
+      if (header.byteLength < 4 || !hasZipLocalFileHeader(header)) {
+        throw new Error("下载内容缺少有效 ZIP 文件头，已停止写入。");
+      }
 
-  const saved = await streamZipToNative({
-    comicName: record.comicName,
-    title: record.title,
-    aid,
-    expectedBytes,
-    replacement: replacement || null,
-    initialChunks
-  }, reader, onProgress, { session: nativeSession });
+      const encoding = (response.headers.get("content-encoding") || "").trim().toLowerCase();
+      const rawLength = Number(response.headers.get("content-length"));
+      const expectedBytes = (!encoding || encoding === "identity") && Number.isSafeInteger(rawLength) && rawLength > 0
+        ? rawLength
+        : null;
 
-  return {
-    downloadAid: aid,
-    comicName: record.comicName,
-    title: record.title,
-    savedFileName: saved.fileName,
-    savedRelativePath: saved.relativePath,
-    bytesWritten: saved.bytesWritten,
-    replacedFilePath: saved.replacedFilePath || null,
-    replacementCleanupError: saved.replacementCleanupError || null
-  };
+      const saved = await streamZipToNative({
+        comicName: record.comicName,
+        title: record.title,
+        aid,
+        expectedBytes,
+        replacement: replacement || null,
+        initialChunks
+      }, reader, onProgress, { session: nativeSession });
+
+      return {
+        downloadAid: aid,
+        comicName: record.comicName,
+        title: record.title,
+        savedFileName: saved.fileName,
+        savedRelativePath: saved.relativePath,
+        bytesWritten: saved.bytesWritten,
+        replacedFilePath: saved.replacedFilePath || null,
+        replacementCleanupError: saved.replacementCleanupError || null
+      };
+    } catch (error) {
+      try { reader.releaseLock(); } catch {}
+      await response.body?.cancel?.().catch(() => {});
+      throw error;
+    }
+  });
 }
 
 async function downloadFloatingZip(record, manifests) {
   const { aid, item } = await resolveTrustedZipItem(record, manifests);
 
-  const { downloadId, relativePath } = await startNamedDownload({
-    zipUrl: item.zipUrl, comicName: record.comicName, title: record.title, aid
-  });
-  try {
-    // 先登记终态监听，再查询 Chrome，兼容下载在返回 ID 前已经完成的情况。
-    const terminal = new Promise((resolve, reject) => {
-      floatingDownloadWaiters.set(downloadId, resolve);
-      chrome.downloads.search({ id: downloadId }).then(([current]) => {
-        if (!current || ["complete", "interrupted"].includes(current.state)) {
-          resolve({ state: current?.state, error: current?.error || (current ? null : "未找到下载任务") });
-        }
-      }, reject);
+  return floatingZipScheduler.run(item.zipUrl, async ({ host }) => {
+    const { downloadId, relativePath } = await startNamedDownload({
+      zipUrl: item.zipUrl, comicName: record.comicName, title: record.title, aid
     });
-    const { state, error } = await terminal;
-    const [completed] = await chrome.downloads.search({ id: downloadId });
-    const reason = await checkFinishedDownload(downloadId, completed, relativePath, state, error);
-    if (reason) throw new Error(reason);
-    const savedFileName = completed.filename.split(/[/\\]/u).at(-1);
-    return {
-      downloadAid: aid, comicName: record.comicName, title: record.title, savedFileName,
-      savedRelativePath: `${relativePath.split("/")[0]}/${savedFileName}`
-    };
-  } finally {
-    floatingDownloadWaiters.delete(downloadId);
-    desiredPathsByDownloadId.delete(downloadId);
-    await forgetFilenamePath(item.zipUrl, relativePath);
-  }
+    try {
+      // 先登记终态监听，再查询 Chrome，兼容下载在返回 ID 前已经完成的情况。
+      const terminal = new Promise((resolve, reject) => {
+        floatingDownloadWaiters.set(downloadId, resolve);
+        chrome.downloads.search({ id: downloadId }).then(([current]) => {
+          if (!current || ["complete", "interrupted"].includes(current.state)) {
+            resolve({ state: current?.state, error: current?.error || (current ? null : "未找到下载任务") });
+          }
+        }, reject);
+      });
+      const { state, error } = await terminal;
+      const [completed] = await chrome.downloads.search({ id: downloadId });
+      const reason = await checkFinishedDownload(downloadId, completed, relativePath, state, error);
+      if (reason) {
+        if (state === "interrupted" && error === "SERVER_FAILED") {
+          const suffixIndex = reason.indexOf("；");
+          const suffix = suffixIndex >= 0 ? reason.slice(suffixIndex) : "";
+          const hostMessage = formatServerFailedError(host, suffix);
+          // 仅在尚未收到有效数据前触发退避重试，避免中途断流导致半成品脏写。
+          if (!(Number(completed?.bytesReceived) > 0)) {
+            throw createRetryableZipError({ message: hostMessage, code: "SERVER_FAILED", host });
+          }
+          throw new Error(hostMessage);
+        }
+        throw new Error(reason);
+      }
+      const savedFileName = completed.filename.split(/[/\\]/u).at(-1);
+      return {
+        downloadAid: aid, comicName: record.comicName, title: record.title, savedFileName,
+        savedRelativePath: `${relativePath.split("/")[0]}/${savedFileName}`
+      };
+    } finally {
+      floatingDownloadWaiters.delete(downloadId);
+      desiredPathsByDownloadId.delete(downloadId);
+      await forgetFilenamePath(item.zipUrl, relativePath);
+    }
+  });
 }
 
 async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
