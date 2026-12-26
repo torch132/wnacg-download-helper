@@ -12,7 +12,13 @@ import {
   truncateUtf8
 } from "./core.js";
 import { findLocalArchive, findUncensoredReplacement } from "./file-system.js";
-import { openNativeSession, pingNativeHost, scanArchivesViaNative, streamZipToNative } from "./native-client.js";
+import {
+  hasNativeMessagingPermission,
+  openNativeSession,
+  pingNativeHost,
+  scanArchivesViaNative,
+  streamZipToNative
+} from "./native-client.js";
 import { SIDE_PANEL_INTENT_MESSAGE, isFreshPanelIntent, withPanelIntents } from "./panel-intent.js";
 import { addActivity, loadAppState, updateAppState } from "./storage.js";
 import { applyPreparedWatch, prepareWatch, readPageSnapshot, requireNewWatchPrefix, resolveDownloadManifest, runUpdateScan } from "./update-scan.js";
@@ -27,6 +33,7 @@ const QUICK_DOWNLOAD_STATES = "WNACG_QUICK_DOWNLOAD_STATES";
 const OPEN_SIDE_PANEL = "WNACG_OPEN_SIDE_PANEL";
 const NATIVE_STATUS = "WNACG_NATIVE_STATUS";
 const NATIVE_PROGRESS_THROTTLE_MS = 180;
+const FLOATING_BATCH_CONCURRENCY = 3;
 
 const ACTIVE_KEY = "wnacgQuickDownloads";
 const FILENAME_PATHS_KEY = "wnacgFilenamePaths";
@@ -60,6 +67,7 @@ let activeWriteQueue = Promise.resolve();
 let filenamePathsWriteQueue = Promise.resolve();
 let filenamePathsLoaded = false;
 let recoveryPromise = null;
+let activeNativeSession = null;
 
 async function configureSidePanel() {
   if (!chrome.sidePanel?.setPanelBehavior) return;
@@ -132,8 +140,11 @@ function validateTrustedUiSource(sender, opts) {
   return validateSource(sender, opts) || isOwnExtensionPage(sender);
 }
 
-async function syncNativeStatus({ persistAlways = false, patch = null } = {}) {
-  const status = await pingNativeHost();
+async function syncNativeStatus({ persistAlways = false, patch = null, session = null } = {}) {
+  const reusableSession = session && !session.closed
+    ? session
+    : (activeNativeSession && !activeNativeSession.closed ? activeNativeSession : null);
+  const status = await pingNativeHost({ session: reusableSession });
   const payload = { ...status, ...(patch || {}), updatedAt: new Date().toISOString() };
   if (persistAlways || status.permitted) {
     await updateDirSummary((summary) => ({
@@ -1433,106 +1444,187 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
     throw new Error("请指定有效的章节键和下载模式。");
   }
   return withScanLock(async () => {
-    const [storedSummary, native] = await Promise.all([
-      chrome.storage.local.get(DIR_SUMMARY_KEY),
-      syncNativeStatus()
-    ]);
+    const storedSummary = await chrome.storage.local.get(DIR_SUMMARY_KEY);
     const summary = storedSummary[DIR_SUMMARY_KEY];
     if (summary?.panelBusy && !summary.panelScan) return { ok: false, state: "scan_busy" };
 
-    // Native Host 已连接但卷未挂载或不可写时，明确报错，不静默降级写入 Chrome 默认下载目录。
-    if (native.connected && !native.mounted) {
-      return { ok: false, state: "native_unmounted", message: native.error || "外置盘未挂载，请先连接目标磁盘。" };
-    }
-    if (native.connected && !native.writable) {
-      return { ok: false, state: "native_not_writable", message: "本地助手目标目录不可写，请检查磁盘权限。" };
-    }
-    const useNative = Boolean(native.connected && native.mounted && native.writable);
-
-    const { updates } = await loadAppState();
-    const keys = [...new Set(recordKeys)];
-    const anchors = [];
-    const modeAllows = mode === "retry" ? ({ status }) => status === "failed" : isActionableUpdate;
-    for (const key of keys) {
-      const anchor = updates.find((record) => recordKeyFor(record) === key && modeAllows(record));
-      if (anchor && !anchors.some((record) => isSameFloatingVersion(record, anchor))) anchors.push(anchor);
-    }
-    const result = {
-      ok: true,
-      ...(useNative ? { backend: "native" } : {}),
-      succeeded: 0,
-      failed: 0,
-      skipped: keys.length - anchors.length,
-      hasReplacementNotice: false
-    };
-    if (!anchors.length) return result;
-
-    const manifests = new Map();
-    const nativeSession = useNative ? openNativeSession() : null;
-    const nativeScanCache = new Map();
+    let nativeSession = null;
     // 下载期间可能长时间没有事件，定期调用扩展 API 避免 Worker 因空闲退出。
     const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo().catch(() => {}), 20_000);
+    let scanningStarted = false;
     try {
-      for (const [index, anchor] of anchors.entries()) {
-        const { updates: latest } = await loadAppState();
-        const group = latest.filter((record) => isSameFloatingVersion(record, anchor));
-        // 只从同版本组投影主记录，普通版与无修正版各自保留状态。
-        const [primary] = reconcileEquivalentChapterUpdates(group);
-        if (!primary || !isActionableUpdate(primary) || !group.some((record) =>
-          recordKeyFor(record) === recordKeyFor(anchor) && modeAllows(record))) {
-          result.skipped += 1;
-          continue;
+      // 提前建立单个活跃 Native 会话并供本轮 ping 与整批并发下载复用，避免额外拉起进程撞上 lockf。
+      if (await hasNativeMessagingPermission()) {
+        try {
+          nativeSession = openNativeSession();
+          activeNativeSession = nativeSession;
+        } catch {
+          nativeSession = null;
         }
-        const replacementFlag = group.some((record) => record.replacement || record.replaces);
-        const baseLabel = `正在下载 ${index + 1}/${anchors.length} · ${primary.title}`;
-        await setBackgroundScan(true, { kind: "download", progress: {
-          current: index + 1, total: anchors.length, label: baseLabel
-        } });
+      }
+      const native = await syncNativeStatus({ session: nativeSession });
+
+      // Native Host 已连接但卷未挂载或不可写时，明确报错，不静默降级写入 Chrome 默认下载目录。
+      if (native.connected && !native.mounted) {
+        return { ok: false, state: "native_unmounted", message: native.error || "外置盘未挂载，请先连接目标磁盘。" };
+      }
+      if (native.connected && !native.writable) {
+        return { ok: false, state: "native_not_writable", message: "本地助手目标目录不可写，请检查磁盘权限。" };
+      }
+      const useNative = Boolean(native.connected && native.mounted && native.writable);
+      if (!useNative && nativeSession) {
+        if (activeNativeSession === nativeSession) activeNativeSession = null;
+        nativeSession.close();
+        nativeSession = null;
+      }
+
+      const { updates } = await loadAppState();
+      const keys = [...new Set(recordKeys)];
+      const anchors = [];
+      const modeAllows = mode === "retry" ? ({ status }) => status === "failed" : isActionableUpdate;
+      for (const key of keys) {
+        const anchor = updates.find((record) => recordKeyFor(record) === key && modeAllows(record));
+        if (anchor && !anchors.some((record) => isSameFloatingVersion(record, anchor))) anchors.push(anchor);
+      }
+      const result = {
+        ok: true,
+        ...(useNative ? { backend: "native" } : {}),
+        succeeded: 0,
+        failed: 0,
+        skipped: keys.length - anchors.length,
+        hasReplacementNotice: false
+      };
+      if (!anchors.length) return result;
+
+      const manifests = new Map();
+      const nativeScanCache = new Map();
+      const comicSerialQueues = new Map();
+      const runComicSerial = (comicName, task) => {
+        const queueKey = String(comicName || "").trim();
+        const prev = comicSerialQueues.get(queueKey) || Promise.resolve();
+        const next = prev.catch(() => {}).then(task);
+        const tail = next.catch(() => {});
+        comicSerialQueues.set(queueKey, tail);
+        tail.finally(() => {
+          if (comicSerialQueues.get(queueKey) === tail) comicSerialQueues.delete(queueKey);
+        });
+        return next;
+      };
+
+      const totalCount = anchors.length;
+      const inFlight = new Map();
+      let completedCount = 0;
+      let lastProgressAt = 0;
+      const buildProgressSnapshot = () => {
+        const activeCount = inFlight.size;
+        let label;
+        if (activeCount === 1) {
+          const [only] = inFlight.values();
+          const pct = only.total ? ` (${Math.min(100, Math.round((only.written / only.total) * 100))}%)` : "";
+          label = `正在下载 1 项（已完成 ${completedCount}/${totalCount}）· ${only.title}${pct}`;
+        } else if (activeCount > 1) {
+          label = `正在下载 ${activeCount} 项（已完成 ${completedCount}/${totalCount}）`;
+        } else {
+          label = `正在下载（已完成 ${completedCount}/${totalCount}）`;
+        }
+        return { current: completedCount, total: totalCount, label };
+      };
+      const reportProgress = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastProgressAt < NATIVE_PROGRESS_THROTTLE_MS) return Promise.resolve();
+        lastProgressAt = now;
+        scanningStarted = true;
+        return setBackgroundScan(true, { kind: "download", progress: buildProgressSnapshot() }).catch(() => {});
+      };
+
+      const processAnchor = async (anchor) => {
+        let primary = null;
+        let replacementFlag = false;
+        const previousStatuses = new Map();
+        // 在状态写锁内原子校验并先标为 downloading，避免同版本被并发重复领取。
+        await updateAppState((state) => {
+          const group = state.updates.filter((record) => isSameFloatingVersion(record, anchor));
+          const [candidate] = reconcileEquivalentChapterUpdates(group);
+          if (!candidate || !isActionableUpdate(candidate) || !group.some((record) =>
+            recordKeyFor(record) === recordKeyFor(anchor) && modeAllows(record))) {
+            return;
+          }
+          primary = candidate;
+          replacementFlag = group.some((record) => record.replacement || record.replaces);
+          state.updates = state.updates.map((record) => {
+            if (!isSameFloatingVersion(record, primary) || !isActionableUpdate(record)) return record;
+            previousStatuses.set(recordKeyFor(record), record.status);
+            return { ...record, status: "downloading", error: null };
+          });
+        });
+        if (!primary) {
+          result.skipped += 1;
+          completedCount += 1;
+          return;
+        }
+
+        const flightKey = recordKeyFor(primary);
+        inFlight.set(flightKey, { title: primary.title, written: 0, total: 0 });
+        await reportProgress(true);
 
         let saved;
         try {
           if (useNative) {
-            let nativeReplacement = null;
-            if (replacementFlag) {
-              if (!nativeScanCache.has(primary.comicName)) {
-                nativeScanCache.set(primary.comicName, await scanArchivesViaNative([primary.comicName], { session: nativeSession }));
+            const runNativeDownload = async () => {
+              let nativeReplacement = null;
+              if (replacementFlag) {
+                if (!nativeScanCache.has(primary.comicName)) {
+                  nativeScanCache.set(primary.comicName, await scanArchivesViaNative([primary.comicName], { session: nativeSession }));
+                }
+                const candidate = findUncensoredReplacement(nativeScanCache.get(primary.comicName), primary.comicName, primary.title);
+                if (candidate && Number.isSafeInteger(candidate.size) && Number.isFinite(candidate.lastModified)) {
+                  nativeReplacement = {
+                    relativePath: candidate.relativePath,
+                    size: candidate.size,
+                    mtimeMs: candidate.lastModified
+                  };
+                }
               }
-              const candidate = findUncensoredReplacement(nativeScanCache.get(primary.comicName), primary.comicName, primary.title);
-              if (candidate && Number.isSafeInteger(candidate.size) && Number.isFinite(candidate.lastModified)) {
-                nativeReplacement = {
-                  relativePath: candidate.relativePath,
-                  size: candidate.size,
-                  mtimeMs: candidate.lastModified
-                };
-              }
-            }
-            let lastReportedAt = 0;
-            saved = await downloadZipViaNative(primary, manifests, nativeSession, {
-              replacement: nativeReplacement,
-              onProgress: ({ written, total }) => {
-                const now = Date.now();
-                if (now - lastReportedAt < NATIVE_PROGRESS_THROTTLE_MS && (!total || written < total)) return;
-                lastReportedAt = now;
-                const pct = total ? ` (${Math.min(100, Math.round((written / total) * 100))}%)` : "";
-                void setBackgroundScan(true, {
-                  kind: "download",
-                  progress: { current: index + 1, total: anchors.length, label: `${baseLabel}${pct}` }
-                }).catch(() => {});
-              }
-            });
-            if (saved.replacedFilePath) nativeScanCache.delete(primary.comicName);
+              const done = await downloadZipViaNative(primary, manifests, nativeSession, {
+                replacement: nativeReplacement,
+                onProgress: ({ written, total }) => {
+                  const entry = inFlight.get(flightKey);
+                  if (!entry) return;
+                  entry.written = written;
+                  entry.total = total;
+                  void reportProgress(false);
+                }
+              });
+              // 每次发布新文件或删除旧档后失效该漫画的扫描缓存，确保后续洗版基于最新磁盘状态校验。
+              nativeScanCache.delete(primary.comicName);
+              return done;
+            };
+            saved = replacementFlag
+              ? await runComicSerial(primary.comicName, runNativeDownload)
+              : await runNativeDownload();
           } else {
             saved = await downloadFloatingZip(primary, manifests);
           }
         } catch (error) {
           const reason = readableDownloadException(error);
           await updateAppState((state) => {
-            state.updates = state.updates.map((record) => isSameFloatingVersion(record, primary) &&
-              modeAllows(record) ? { ...record, status: "failed", failedAt: new Date().toISOString(), error: reason } : record);
+            state.updates = state.updates.map((record) => {
+              if (!isSameFloatingVersion(record, primary)) return record;
+              const prevStatus = previousStatuses.get(recordKeyFor(record));
+              if (record.status !== "downloading" && !modeAllows(record)) return record;
+              const shouldFail = prevStatus ? modeAllows({ status: prevStatus }) : modeAllows(record);
+              if (shouldFail) {
+                return { ...record, status: "failed", failedAt: new Date().toISOString(), error: reason };
+              }
+              return { ...record, status: prevStatus || "pending", error: null };
+            });
             addActivity(state, "error", `${useNative ? "本地助手" : "浮窗"}下载失败“${primary.title}”：${reason}`);
           });
           result.failed += 1;
-          continue;
+          inFlight.delete(flightKey);
+          completedCount += 1;
+          await reportProgress(true);
+          return;
         }
 
         const cleanupError = useNative ? (saved.replacementCleanupError || null) : null;
@@ -1541,7 +1633,7 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
           const downloadedAt = new Date().toISOString();
           const { savedRelativePath, savedFileName } = saved;
           state.updates = state.updates.map((record) => isSameFloatingVersion(record, primary) &&
-            isActionableUpdate(record) ? {
+            (record.status === "downloading" || isActionableUpdate(record)) ? {
               ...record,
               status: "downloaded",
               selected: false,
@@ -1573,12 +1665,27 @@ async function handleFloatingBatchDownload({ recordKeys, mode }, sender) {
         }
         result.succeeded += 1;
         result.hasReplacementNotice ||= useNative ? Boolean(cleanupError) : replacementFlag;
-      }
+        inFlight.delete(flightKey);
+        completedCount += 1;
+        await reportProgress(true);
+      };
+
+      let nextIndex = 0;
+      const workerCount = Math.min(FLOATING_BATCH_CONCURRENCY, anchors.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const currentIndex = nextIndex;
+          nextIndex += 1;
+          if (currentIndex >= anchors.length) break;
+          await processAnchor(anchors[currentIndex]);
+        }
+      }));
       return result;
     } finally {
+      if (activeNativeSession === nativeSession) activeNativeSession = null;
       nativeSession?.close();
       clearInterval(keepAlive);
-      await setBackgroundScan(false);
+      if (scanningStarted) await setBackgroundScan(false);
     }
   });
 }

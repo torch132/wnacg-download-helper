@@ -91,6 +91,30 @@ test("hasNativeMessagingPermission 与 pingNativeHost 正确区分未授权、�
   assert.equal(okRes.writable, true);
   assert.equal(envOk.disconnectCount, 1);
 
+  // 传入活跃共享会话时直接复用该会话发送 ping，不新建也不关闭连接
+  let sharedRequests = 0;
+  let sharedClosed = false;
+  const sharedSession = {
+    get closed() { return sharedClosed; },
+    async request(payload) {
+      sharedRequests += 1;
+      assert.equal(payload.cmd, "ping");
+      return {
+        v: 1, id: "shared-ping", ok: true, version: "1.0.0",
+        libraryDir: "/Volumes/media/comic/R18+/韩漫",
+        saveDir: "/Volumes/media/comic/R18+/韩漫",
+        mounted: true, writable: true
+      };
+    },
+    close() { sharedClosed = true; }
+  };
+  const sharedRes = await pingNativeHost({ session: sharedSession });
+  assert.equal(sharedRes.connected, true);
+  assert.equal(sharedRes.mounted, true);
+  assert.equal(sharedRequests, 1);
+  assert.equal(sharedClosed, false);
+  assert.equal(envOk.disconnectCount, 1);
+
   mockNativeChrome({
     permitted: true,
     onRequest: (msg) => ({

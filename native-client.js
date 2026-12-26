@@ -107,7 +107,7 @@ export function openNativeSession({ hostName = NATIVE_HOST_NAME } = {}) {
 }
 
 /** 探测本机助手连接与外置盘挂载状态；未授权或未安装时返回结构化状态而非抛错。 */
-export async function pingNativeHost({ timeoutMs = DEFAULT_FIRST_RESPONSE_MS } = {}) {
+export async function pingNativeHost({ session: sharedSession, timeoutMs = DEFAULT_FIRST_RESPONSE_MS } = {}) {
   const permitted = await hasNativeMessagingPermission();
   if (!permitted) {
     return {
@@ -120,9 +120,10 @@ export async function pingNativeHost({ timeoutMs = DEFAULT_FIRST_RESPONSE_MS } =
       error: ""
     };
   }
+  const ownSession = !sharedSession || sharedSession.closed;
   let session;
   try {
-    session = openNativeSession();
+    session = ownSession ? openNativeSession() : sharedSession;
     const res = await session.request({ cmd: "ping" }, timeoutMs);
     return {
       permitted: true,
@@ -145,7 +146,7 @@ export async function pingNativeHost({ timeoutMs = DEFAULT_FIRST_RESPONSE_MS } =
       error: error?.message || "无法连接本机写入助手。"
     };
   } finally {
-    session?.close();
+    if (ownSession) session?.close();
   }
 }
 
