@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { MAX_FOLDER_BYTES, sanitizeFileName, truncateUtf8 } from "../core.js";
 import {
+  MAX_ACTIVE_JOBS,
   SCAN_PAGE_MAX_BYTES,
   parseMountTable,
   validateTwoSegmentZipPath,
@@ -472,6 +473,148 @@ test("writeZip 覆盖有效写盘、同名不覆盖、坏 ZIP 拒删旧档、路
     assert.equal(fs.existsSync(partPath), true);
     await host.close();
     assert.equal(fs.existsSync(partPath), false, "进程 EOF 退出后必须清理未提交 .part");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("writeZip 支持单进程多 jobId 交错并发、上限 JOB_BUSY、单任务隔离及 EOF 全量回收 .part", async () => {
+  const fixture = makeTempFixture();
+  try {
+    const host = spawnNativeHost(process.execPath, [HOST_PATH, TEST_ORIGIN], {
+      WNACG_HELPER_CONFIG: fixture.configPath
+    });
+    assert.ok(MAX_ACTIVE_JOBS >= 4, `MAX_ACTIVE_JOBS 应 >= 4，实际为 ${MAX_ACTIVE_JOBS}`);
+
+    // 1. 同一连接 3 路并发 writeZip 交错发送 begin / chunk / commit（其中一路省略 jobId 由 Host 生成）
+    const jobs = [
+      { comicName: "并发韩漫A", title: "并发韩漫A 第01话 [中国翻訳]", aid: "20001", zip: buildValidZip("a01.jpg", "payload-alpha-1111") },
+      { comicName: "并发韩漫B", title: "并发韩漫B 第02话 [中国翻訳]", aid: "20002", zip: buildValidZip("b02.jpg", "payload-beta-222222") },
+      { comicName: "并发韩漫A", title: "并发韩漫A 第03话 [中国翻訳]", aid: "20003", zip: buildValidZip("a03.jpg", "payload-gamma-33333333") }
+    ];
+    const b0 = await host.send({
+      v: 1, id: "c-b0", cmd: "writeZip", stage: "begin",
+      jobId: "job-concurrent-1", comicName: jobs[0].comicName, title: jobs[0].title, aid: jobs[0].aid, expectedBytes: jobs[0].zip.length
+    });
+    const b1 = await host.send({
+      v: 1, id: "c-b1", cmd: "writeZip", stage: "begin",
+      jobId: "job-concurrent-2", comicName: jobs[1].comicName, title: jobs[1].title, aid: jobs[1].aid, expectedBytes: jobs[1].zip.length
+    });
+    const b2 = await host.send({
+      v: 1, id: "c-b2", cmd: "writeZip", stage: "begin",
+      comicName: jobs[2].comicName, title: jobs[2].title, aid: jobs[2].aid, expectedBytes: jobs[2].zip.length
+    });
+    assert.equal(b0.ok, true);
+    assert.equal(b1.ok, true);
+    assert.equal(b2.ok, true);
+    assert.ok(b2.jobId && b2.jobId !== b0.jobId && b2.jobId !== b1.jobId);
+    const jobIds = [b0.jobId, b1.jobId, b2.jobId];
+
+    // 交错发送第 0 块与第 1 块
+    for (let i = 0; i < 3; i += 1) {
+      const half = Math.floor(jobs[i].zip.length / 2);
+      const res = await host.send({
+        v: 1, id: `c-c0-${i}`, cmd: "writeZip", stage: "chunk",
+        jobId: jobIds[i], seq: 0, data: jobs[i].zip.subarray(0, half).toString("base64")
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.nextSeq, 1);
+    }
+    for (let i = 2; i >= 0; i -= 1) {
+      const half = Math.floor(jobs[i].zip.length / 2);
+      const res = await host.send({
+        v: 1, id: `c-c1-${i}`, cmd: "writeZip", stage: "chunk",
+        jobId: jobIds[i], seq: 1, data: jobs[i].zip.subarray(half).toString("base64")
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.bytesWritten, jobs[i].zip.length);
+    }
+    // 乱序 commit 全部 3 路
+    for (const idx of [1, 2, 0]) {
+      const committed = await host.send({
+        v: 1, id: `c-done-${idx}`, cmd: "writeZip", stage: "commit",
+        jobId: jobIds[idx], bytesWritten: jobs[idx].zip.length
+      });
+      assert.equal(committed.ok, true);
+      const savedPath = path.join(fixture.rootDir, committed.relativePath);
+      assert.deepEqual(fs.readFileSync(savedPath), jobs[idx].zip);
+      assert.equal(
+        fs.existsSync(path.join(fixture.rootDir, jobs[idx].comicName, `.wnacg-${jobIds[idx]}.part`)),
+        false
+      );
+    }
+
+    // 2. 超过 MAX_ACTIVE_JOBS 时返回 JOB_BUSY，且已有任务不受影响
+    const slotIds = [];
+    for (let i = 0; i < MAX_ACTIVE_JOBS; i += 1) {
+      const res = await host.send({
+        v: 1, id: `cap-b-${i}`, cmd: "writeZip", stage: "begin",
+        jobId: `job-slot-${i}`, comicName: "并发槽位漫画", title: `并发槽位漫画 第${i + 1}话`, aid: String(21000 + i)
+      });
+      assert.equal(res.ok, true);
+      slotIds.push(res.jobId);
+    }
+    const overflow = await host.send({
+      v: 1, id: "cap-overflow", cmd: "writeZip", stage: "begin",
+      jobId: "job-slot-overflow", comicName: "并发槽位漫画", title: "并发槽位漫画 第99话", aid: "21099"
+    });
+    assert.equal(overflow.ok, false);
+    assert.equal(overflow.code, "JOB_BUSY");
+
+    // 单任务 abort 只释放对应槽位，兄弟任务不受影响
+    const aborted = await host.send({
+      v: 1, id: "cap-abort-0", cmd: "writeZip", stage: "abort", jobId: slotIds[0]
+    });
+    assert.equal(aborted.ok, true);
+    assert.equal(fs.existsSync(path.join(fixture.rootDir, "并发槽位漫画", `.wnacg-${slotIds[0]}.part`)), false);
+    assert.equal(fs.existsSync(path.join(fixture.rootDir, "并发槽位漫画", `.wnacg-${slotIds[1]}.part`)), true);
+
+    // 释放一个槽位后可立即接入新任务；坏 ZIP 提交失败拒删旧档且不干扰兄弟任务
+    const oldZipPath = path.join(fixture.rootDir, "并发韩漫A", "并发韩漫A 第01话 [中国翻訳].zip");
+    const oldStat = fs.statSync(oldZipPath);
+    const badBegin = await host.send({
+      v: 1, id: "iso-bad-b", cmd: "writeZip", stage: "begin",
+      jobId: "job-iso-bad", comicName: "并发韩漫A", title: "并发韩漫A 第01话 [無修正] [中国翻訳]", aid: "22001",
+      replacement: { relativePath: "并发韩漫A/并发韩漫A 第01话 [中国翻訳].zip", size: oldStat.size, mtimeMs: oldStat.mtimeMs }
+    });
+    assert.equal(badBegin.ok, true);
+    const badZip = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+    await host.send({
+      v: 1, id: "iso-bad-c", cmd: "writeZip", stage: "chunk",
+      jobId: "job-iso-bad", seq: 0, data: badZip.toString("base64")
+    });
+    const badCommit = await host.send({
+      v: 1, id: "iso-bad-commit", cmd: "writeZip", stage: "commit",
+      jobId: "job-iso-bad", bytesWritten: badZip.length
+    });
+    assert.equal(badCommit.ok, false);
+    assert.equal(badCommit.code, "INVALID_ZIP");
+    assert.equal(fs.existsSync(oldZipPath), true, "坏 ZIP 失败后旧档必须保留");
+    assert.equal(fs.existsSync(path.join(fixture.rootDir, "并发韩漫A", ".wnacg-job-iso-bad.part")), false);
+
+    // 兄弟任务 slotIds[1] 仍能正常写入并提交
+    const siblingZip = buildValidZip("sib.jpg", "sibling-still-healthy");
+    const sibChunk = await host.send({
+      v: 1, id: "iso-sib-c", cmd: "writeZip", stage: "chunk",
+      jobId: slotIds[1], seq: 0, data: siblingZip.toString("base64")
+    });
+    assert.equal(sibChunk.ok, true);
+    const sibCommit = await host.send({
+      v: 1, id: "iso-sib-done", cmd: "writeZip", stage: "commit",
+      jobId: slotIds[1], bytesWritten: siblingZip.length
+    });
+    assert.equal(sibCommit.ok, true);
+    assert.deepEqual(fs.readFileSync(path.join(fixture.rootDir, sibCommit.relativePath)), siblingZip);
+
+    // 3. 剩余未提交的多路任务（slotIds[2..]）在 stdin EOF 时全量回收 .part
+    const remainingParts = slotIds.slice(2).map((id) => path.join(fixture.rootDir, "并发槽位漫画", `.wnacg-${id}.part`));
+    for (const partPath of remainingParts) {
+      assert.equal(fs.existsSync(partPath), true);
+    }
+    await host.close();
+    for (const partPath of remainingParts) {
+      assert.equal(fs.existsSync(partPath), false, `stdin EOF 后未清理残留临时文件：${partPath}`);
+    }
   } finally {
     fixture.cleanup();
   }

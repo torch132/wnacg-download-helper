@@ -16,6 +16,7 @@ export const MAX_IN_FRAME_BYTES = 768 * 1024;
 export const MAX_OUT_FRAME_BYTES = 768 * 1024;
 export const SCAN_PAGE_MAX_BYTES = 512 * 1024;
 export const MAX_CHUNK_RAW_BYTES = 256 * 1024;
+export const MAX_ACTIVE_JOBS = 6;
 
 const MAX_ZIP_EOCD_SCAN_BYTES = 65_577;
 const MAX_ZIP_CD_BYTES = 32 * 1024 * 1024;
@@ -24,7 +25,7 @@ const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
-let activeJob = null;
+const activeJobs = new Map();
 const scanCursors = new Map();
 
 const hostError = (code, message) => Object.assign(new Error(message), { code });
@@ -329,12 +330,24 @@ function packScanPage(queue, responseId) {
   return entries;
 }
 
-function cleanupActiveJob() {
-  if (!activeJob) return;
-  const job = activeJob;
-  activeJob = null;
-  if (job.fd !== null) { try { fs.closeSync(job.fd); } catch {} job.fd = null; }
-  if (job.partPath) { try { fs.unlinkSync(job.partPath); } catch {} }
+function cleanupJob(jobId) {
+  const job = activeJobs.get(jobId);
+  if (!job) return;
+  activeJobs.delete(jobId);
+  if (job.fd !== null) {
+    try { fs.closeSync(job.fd); } catch {}
+    job.fd = null;
+  }
+  if (job.partPath) {
+    try { fs.unlinkSync(job.partPath); } catch {}
+    job.partPath = null;
+  }
+}
+
+function cleanupAllActiveJobs() {
+  for (const jobId of [...activeJobs.keys()]) {
+    cleanupJob(jobId);
+  }
 }
 
 function pathExistsNoFollow(filePath) {
@@ -425,17 +438,25 @@ function handleScanArchives(msg, config) {
 function handleWriteZip(msg, config) {
   const { stage } = msg;
   if (stage === "abort") {
-    if (activeJob && (!msg.jobId || activeJob.jobId === msg.jobId)) cleanupActiveJob();
+    if (typeof msg.jobId === "string" && msg.jobId) cleanupJob(msg.jobId);
+    else cleanupAllActiveJobs();
     return { v: 1, id: msg.id, ok: true, aborted: true };
   }
   if (stage === "begin") {
-    if (activeJob) throw hostError("JOB_BUSY", "已有未完成的写入任务，请先提交或取消。");
-    const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
+    if (activeJobs.size >= MAX_ACTIVE_JOBS) {
+      throw hostError("JOB_BUSY", `并发写入任务已达上限（${MAX_ACTIVE_JOBS}），请等待已有任务完成。`);
+    }
+    const jobId = msg.jobId == null
+      ? `job-${crypto.randomBytes(10).toString("hex")}`
+      : (typeof msg.jobId === "string" ? msg.jobId : "");
     const comicName = typeof msg.comicName === "string" ? msg.comicName.trim() : "";
     const title = typeof msg.title === "string" ? msg.title.trim() : "";
     const aid = String(msg.aid ?? "").trim();
     if (!/^[A-Za-z0-9_-]{4,64}$/.test(jobId) || !comicName || !title || !/^\d{1,12}$/.test(aid)) {
       throw hostError("INVALID_REQUEST", "writeZip.begin 参数无效。");
+    }
+    if (activeJobs.has(jobId)) {
+      throw hostError("JOB_BUSY", "写入任务 ID 已被占用，请更换任务标识。");
     }
     const expectedBytes = msg.expectedBytes == null ? null : Number(msg.expectedBytes);
     if (expectedBytes !== null && (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0)) {
@@ -460,16 +481,17 @@ function handleWriteZip(msg, config) {
     const { folderPath, stat: folderStat } = assertConfinedFolder(mount.realDir, mount.dev, folderName);
     const partPath = path.join(folderPath, `.wnacg-${jobId}.part`);
     const fd = fs.openSync(partPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o600);
-    activeJob = {
+    activeJobs.set(jobId, {
       jobId, comicName, title, aid, expectedBytes, replacement,
       folderName, folderPath, folderDev: folderStat.dev, folderIno: folderStat.ino,
       rootDev: mount.dev, partPath, fd, nextSeq: 0, bytesWritten: 0, headerBytes: []
-    };
+    });
     return { v: 1, id: msg.id, ok: true, jobId, nextSeq: 0 };
   }
   if (stage === "chunk") {
-    if (!activeJob || activeJob.jobId !== msg.jobId) throw hostError("JOB_NOT_FOUND", "写入任务不存在或已结束。");
-    if (msg.seq !== activeJob.nextSeq) throw hostError("SEQ_MISMATCH", `分块序号错乱：期望 ${activeJob.nextSeq}。`);
+    const job = typeof msg.jobId === "string" ? activeJobs.get(msg.jobId) : null;
+    if (!job) throw hostError("JOB_NOT_FOUND", "写入任务不存在或已结束。");
+    if (msg.seq !== job.nextSeq) throw hostError("SEQ_MISMATCH", `分块序号错乱：期望 ${job.nextSeq}。`);
     if (typeof msg.data !== "string" || !msg.data.length || msg.data.length % 4 !== 0 || !BASE64_PATTERN.test(msg.data)) {
       throw hostError("INVALID_CHUNK", "分块 Base64 数据无效。");
     }
@@ -477,27 +499,32 @@ function handleWriteZip(msg, config) {
     if (chunk.byteLength === 0 || chunk.byteLength > MAX_CHUNK_RAW_BYTES) {
       throw hostError("INVALID_CHUNK", "分块大小超出 256 KiB 限制。");
     }
-    if (activeJob.headerBytes.length < 4) {
-      for (let i = 0; i < chunk.byteLength && activeJob.headerBytes.length < 4; i += 1) activeJob.headerBytes.push(chunk[i]);
-      if (activeJob.headerBytes.length === 4 && !hasZipLocalFileHeader(activeJob.headerBytes)) {
-        cleanupActiveJob();
+    if (job.headerBytes.length < 4) {
+      for (let i = 0; i < chunk.byteLength && job.headerBytes.length < 4; i += 1) job.headerBytes.push(chunk[i]);
+      if (job.headerBytes.length === 4 && !hasZipLocalFileHeader(job.headerBytes)) {
+        cleanupJob(job.jobId);
         throw hostError("INVALID_ZIP", "写入内容缺少有效 ZIP 文件头（PK\\x03\\x04）。");
       }
     }
-    for (let off = 0; off < chunk.byteLength;) off += fs.writeSync(activeJob.fd, chunk, off, chunk.byteLength - off);
-    activeJob.bytesWritten += chunk.byteLength;
-    activeJob.nextSeq += 1;
-    return { v: 1, id: msg.id, ok: true, jobId: activeJob.jobId, nextSeq: activeJob.nextSeq, bytesWritten: activeJob.bytesWritten };
+    try {
+      for (let off = 0; off < chunk.byteLength;) off += fs.writeSync(job.fd, chunk, off, chunk.byteLength - off);
+    } catch (error) {
+      cleanupJob(job.jobId);
+      throw error;
+    }
+    job.bytesWritten += chunk.byteLength;
+    job.nextSeq += 1;
+    return { v: 1, id: msg.id, ok: true, jobId: job.jobId, nextSeq: job.nextSeq, bytesWritten: job.bytesWritten };
   }
   if (stage === "commit") {
-    if (!activeJob || activeJob.jobId !== msg.jobId) throw hostError("JOB_NOT_FOUND", "待提交的写入任务不存在。");
-    const job = activeJob;
+    const job = typeof msg.jobId === "string" ? activeJobs.get(msg.jobId) : null;
+    if (!job) throw hostError("JOB_NOT_FOUND", "待提交的写入任务不存在。");
     if (msg.bytesWritten !== job.bytesWritten) {
-      cleanupActiveJob();
+      cleanupJob(job.jobId);
       throw hostError("SIZE_MISMATCH", `提交字节数不一致：客户端 ${msg.bytesWritten}，磁盘 ${job.bytesWritten}。`);
     }
     if (job.expectedBytes !== null && job.bytesWritten !== job.expectedBytes) {
-      cleanupActiveJob();
+      cleanupJob(job.jobId);
       throw hostError("SIZE_MISMATCH", `ZIP 下载不完整：预期 ${job.expectedBytes} 字节，实际 ${job.bytesWritten} 字节。`);
     }
     try {
@@ -518,7 +545,7 @@ function handleWriteZip(msg, config) {
       if (pathExistsNoFollow(finalPath)) throw hostError("FILE_EXISTS", "目标 ZIP 文件已存在，拒绝覆盖。");
       fs.renameSync(job.partPath, finalPath);
       job.partPath = null;
-      activeJob = null;
+      activeJobs.delete(job.jobId);
 
       const { stat: publishedStat } = verifyZipFileAtPath(finalPath, job.bytesWritten, job.rootDev);
       const finalRelativePath = `${job.folderName}/${finalName}`;
@@ -529,7 +556,7 @@ function handleWriteZip(msg, config) {
         replacedFilePath, replacementCleanupError
       };
     } catch (error) {
-      cleanupActiveJob();
+      cleanupJob(job.jobId);
       if (!error.code) error.code = "INVALID_ZIP";
       throw error;
     }
@@ -567,7 +594,7 @@ function startStdioLoop() {
   const terminate = (reason) => {
     if (fatal) return;
     fatal = true;
-    cleanupActiveJob();
+    cleanupAllActiveJobs();
     if (reason) logError("terminate", reason);
     process.exit(reason ? 1 : 0);
   };
