@@ -1,5 +1,7 @@
 const WNACG_ORIGIN = "https://www.wnacg.com";
 const DEFAULT_DOWNLOAD_HOST = "wn01.download";
+export const SERVER1_DOWNLOAD_HOST = "wcdn.date";
+export const DEFAULT_SERVER1_WORKER_API = "https://d1.wcdn.date/api/generate-link";
 
 export const UPDATE_STATUS = Object.freeze({
   PENDING: "pending",
@@ -211,27 +213,337 @@ export function parseAlbumListHtml(
   return albums;
 }
 
-export function isAllowedDownloadUrl(
-  value,
-  { allowedHost = DEFAULT_DOWNLOAD_HOST } = {},
-) {
+function matchesTrustedHost(hostname, expectedHost) {
+  const host = String(hostname || "").toLowerCase();
+  const expected = String(expectedHost || "").toLowerCase();
+  if (!host || !expected) return false;
+  return host === expected || host.endsWith(`.${expected}`);
+}
+
+function parseTrustedHttpsUrl(value) {
   let url;
   try {
     url = new URL(String(value));
   } catch {
-    return false;
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (url.port && url.port !== "443") return null;
+  return url;
+}
+
+export function isTrustedServer1Host(hostname) {
+  return matchesTrustedHost(hostname, SERVER1_DOWNLOAD_HOST);
+}
+
+export function isAllowedServer1Url(
+  value,
+  { allowedHost = SERVER1_DOWNLOAD_HOST } = {},
+) {
+  const url = parseTrustedHttpsUrl(value);
+  if (!url) return false;
+  return matchesTrustedHost(url.hostname, allowedHost) && url.pathname.length > 1;
+}
+
+export function isAllowedDownloadUrl(
+  value,
+  { allowedHost } = {},
+) {
+  const url = parseTrustedHttpsUrl(value);
+  if (!url) return false;
+
+  if (allowedHost !== undefined) {
+    const expected = String(allowedHost || "").toLowerCase();
+    if (!expected || !matchesTrustedHost(url.hostname, expected)) return false;
+    return expected === SERVER1_DOWNLOAD_HOST
+      ? url.pathname.length > 1
+      : url.pathname.toLowerCase().endsWith(".zip");
   }
 
-  const hostname = url.hostname.toLowerCase();
-  const expectedHost = String(allowedHost).toLowerCase();
-  if (!expectedHost) return false;
-  const hostAllowed =
-    hostname === expectedHost || hostname.endsWith(`.${expectedHost}`);
-  return (
-    url.protocol === "https:" &&
-    hostAllowed &&
-    url.pathname.toLowerCase().endsWith(".zip")
-  );
+  if (matchesTrustedHost(url.hostname, DEFAULT_DOWNLOAD_HOST)) {
+    return url.pathname.toLowerCase().endsWith(".zip");
+  }
+  if (matchesTrustedHost(url.hostname, SERVER1_DOWNLOAD_HOST)) {
+    return url.pathname.length > 1;
+  }
+  return false;
+}
+
+function decodeJsStringLiteral(raw) {
+  let result = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch !== "\\" || i + 1 >= raw.length) {
+      result += ch;
+      continue;
+    }
+    i += 1;
+    const esc = raw[i];
+    if (esc === "\r") {
+      if (raw[i + 1] === "\n") i += 1;
+      continue;
+    }
+    if (esc === "\n") continue;
+    if (esc === "n") { result += "\n"; continue; }
+    if (esc === "r") { result += "\r"; continue; }
+    if (esc === "t") { result += "\t"; continue; }
+    if (esc === "b") { result += "\b"; continue; }
+    if (esc === "f") { result += "\f"; continue; }
+    if (esc === "v") { result += "\v"; continue; }
+    if (esc === "0") { result += "\0"; continue; }
+    if (esc === "\\" || esc === "'" || esc === '"' || esc === "/") {
+      result += esc;
+      continue;
+    }
+    if (esc === "x") {
+      const hex = raw.slice(i + 1, i + 3);
+      if (/^[\da-f]{2}$/iu.test(hex)) {
+        result += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 2;
+        continue;
+      }
+    }
+    if (esc === "u") {
+      if (raw[i + 1] === "{") {
+        const closeBrace = raw.indexOf("}", i + 2);
+        const hex = closeBrace > i + 2 ? raw.slice(i + 2, closeBrace) : "";
+        if (/^[\da-f]+$/iu.test(hex)) {
+          const codePoint = Number.parseInt(hex, 16);
+          if (codePoint <= 0x10ffff) {
+            result += String.fromCodePoint(codePoint);
+            i = closeBrace;
+            continue;
+          }
+        }
+      } else {
+        const hex = raw.slice(i + 1, i + 5);
+        if (/^[\da-f]{4}$/iu.test(hex)) {
+          result += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 4;
+          continue;
+        }
+      }
+    }
+    result += esc;
+  }
+  return result;
+}
+
+function readJsQuotedString(source, startIndex) {
+  const quote = source[startIndex];
+  if (quote !== '"' && quote !== "'") return null;
+  let i = startIndex + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\\") {
+      if (source[i + 1] === "\r" && source[i + 2] === "\n") i += 3;
+      else i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return {
+        value: decodeJsStringLiteral(source.slice(startIndex + 1, i)),
+        endIndex: i + 1,
+      };
+    }
+    if (ch === "\n" || ch === "\r") return null;
+    i += 1;
+  }
+  return null;
+}
+
+function skipJsWhitespaceAndComments(source, startIndex) {
+  let i = startIndex;
+  while (i < source.length) {
+    const ch = source[i];
+    if (/\s/u.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end === -1) return source.length;
+      i = end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function extractJsObjectBlock(source, openBraceIndex) {
+  if (source[openBraceIndex] !== "{") return null;
+  let i = openBraceIndex + 1;
+  let depth = 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'") {
+      const str = readJsQuotedString(source, i);
+      if (!str) return null;
+      i = str.endIndex;
+      continue;
+    }
+    if (ch === "`") {
+      i += 1;
+      while (i < source.length && source[i] !== "`") {
+        i += source[i] === "\\" ? 2 : 1;
+      }
+      if (i >= source.length) return null;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end === -1) return null;
+      i = end + 2;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          body: source.slice(openBraceIndex + 1, i),
+          endIndex: i + 1,
+        };
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipJsExpressionValue(source, startIndex) {
+  let i = startIndex;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'") {
+      const str = readJsQuotedString(source, i);
+      if (!str) return source.length;
+      i = str.endIndex;
+      continue;
+    }
+    if (ch === "/" && (source[i + 1] === "/" || source[i + 1] === "*")) {
+      i = skipJsWhitespaceAndComments(source, i);
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+    else if (ch === "," && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      return i;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function parseJsStringObjectFields(body) {
+  const fields = {};
+  let i = 0;
+  while (i < body.length) {
+    i = skipJsWhitespaceAndComments(body, i);
+    if (i >= body.length) break;
+    if (body[i] === ",") {
+      i += 1;
+      continue;
+    }
+
+    let key = null;
+    if (body[i] === '"' || body[i] === "'") {
+      const parsedKey = readJsQuotedString(body, i);
+      if (!parsedKey) break;
+      key = parsedKey.value;
+      i = parsedKey.endIndex;
+    } else {
+      const idMatch = body.slice(i).match(/^[A-Za-z_$][A-Za-z0-9_$]*/u);
+      if (!idMatch) {
+        i = skipJsExpressionValue(body, i);
+        continue;
+      }
+      key = idMatch[0];
+      i += key.length;
+    }
+
+    i = skipJsWhitespaceAndComments(body, i);
+    if (body[i] !== ":") {
+      i = skipJsExpressionValue(body, i);
+      continue;
+    }
+    i = skipJsWhitespaceAndComments(body, i + 1);
+    if (body[i] === '"' || body[i] === "'") {
+      const parsedVal = readJsQuotedString(body, i);
+      if (!parsedVal) break;
+      fields[key] = parsedVal.value;
+      i = parsedVal.endIndex;
+    } else {
+      i = skipJsExpressionValue(body, i);
+    }
+    i = skipJsWhitespaceAndComments(body, i);
+    if (body[i] === ",") i += 1;
+  }
+  return fields;
+}
+
+/**
+ * 安全解析下载页内联脚本中的 Server 1 配置（CONFIG = { WORKER_API, FILE_KEY, FILE_NAME }
+ * 或独立的 WORKER_API 常量）。不使用 eval/Function，完整处理单双引号与常见转义序列。
+ */
+export function parseServer1ConfigText(html) {
+  const source = String(html ?? "");
+  let workerApi = null;
+  let fileKey = null;
+  let fileName = null;
+
+  for (const match of source.matchAll(/\bCONFIG\s*=\s*\{/gu)) {
+    const braceIndex = match.index + match[0].length - 1;
+    const block = extractJsObjectBlock(source, braceIndex);
+    if (!block) continue;
+    const fields = parseJsStringObjectFields(block.body);
+    const candidateKey = typeof fields.FILE_KEY === "string" ? fields.FILE_KEY.trim() : "";
+    const candidateApi = typeof fields.WORKER_API === "string" ? fields.WORKER_API.trim() : "";
+    const candidateName = typeof fields.FILE_NAME === "string" ? fields.FILE_NAME.trim() : "";
+    if (candidateKey || candidateApi || candidateName) {
+      workerApi = candidateApi || null;
+      fileKey = candidateKey || null;
+      fileName = candidateName || null;
+      break;
+    }
+  }
+
+  if (!workerApi) {
+    for (const match of source.matchAll(/\bWORKER_API\s*=\s*(?=['"])/gu)) {
+      const quoteIndex = match.index + match[0].length;
+      const parsed = readJsQuotedString(source, quoteIndex);
+      if (parsed?.value?.trim()) {
+        workerApi = parsed.value.trim();
+        break;
+      }
+    }
+  }
+
+  return {
+    server1WorkerApi: workerApi,
+    server1FileKey: fileKey,
+    server1FileName: fileName,
+  };
 }
 
 function decodeHtmlAttribute(value) {
@@ -355,12 +667,38 @@ function collectionRowFragments(html) {
   );
 }
 
-function buildDownloadItem({ sourceAid, downloadAid, title, downloadPageUrl, zipUrl, isCollection }) {
+function normalizeServer1FileName(fileName, title) {
+  const explicit = String(fileName ?? "").trim();
+  if (explicit) return explicit;
+  const cleanTitle = String(title ?? "").trim();
+  if (!cleanTitle) return null;
+  return /\.zip$/iu.test(cleanTitle) ? cleanTitle : `${cleanTitle}.zip`;
+}
+
+function buildDownloadItem({
+  sourceAid,
+  downloadAid,
+  title,
+  downloadPageUrl,
+  zipUrl,
+  isCollection,
+  server1WorkerApi = null,
+  server1FileKey = null,
+  server1FileName = null,
+}) {
   const source = String(sourceAid ?? "").trim();
   const download = String(downloadAid ?? "").trim();
   if (!source || !download) {
     throw new WnacgParseError("下载项目缺少有效 aid。");
   }
+  const cleanTitle = String(title ?? "").trim();
+  const cleanKey = String(server1FileKey ?? "").trim() || null;
+  const cleanApi = cleanKey
+    ? (String(server1WorkerApi ?? "").trim() || DEFAULT_SERVER1_WORKER_API)
+    : null;
+  const cleanName = cleanKey
+    ? normalizeServer1FileName(server1FileName, cleanTitle)
+    : null;
   return {
     recordKey: isCollection
       ? `bundle:${source}:${download}`
@@ -368,10 +706,13 @@ function buildDownloadItem({ sourceAid, downloadAid, title, downloadPageUrl, zip
     aid: download,
     sourceAid: source,
     downloadAid: download,
-    title: String(title ?? "").trim(),
+    title: cleanTitle,
     downloadPageUrl,
     zipUrl,
     isCollection: Boolean(isCollection),
+    server1WorkerApi: cleanApi,
+    server1FileKey: cleanKey,
+    server1FileName: cleanName,
   };
 }
 
@@ -385,7 +726,8 @@ function stripLeadingEpisodePrefix(value) {
 }
 
 function parseCollectionRow(row, options) {
-  const { sourceAid, baseUrl, allowedHost } = options;
+  const { sourceAid, baseUrl, allowedHost, server1WorkerApi = null } = options;
+  const rowTag = firstTagWithClass(row, "div", "ch-row");
   const infoTag = firstTagWithClass(row, "a", "ch-info");
   const downloadTag = firstTagWithClass(row, "a", "ch-dl2");
   const infoHref = infoTag ? quotedAttribute(infoTag, "href") : null;
@@ -397,6 +739,7 @@ function parseCollectionRow(row, options) {
   const title = stripLeadingEpisodePrefix(rawTitle);
   const href = downloadTag ? quotedAttribute(downloadTag, "href") : null;
   const zipUrl = href ? absoluteUrl(href, baseUrl) : null;
+  const server1FileKey = rowTag ? (quotedAttribute(rowTag, "data-key") || "").trim() || null : null;
 
   let childPage;
   try {
@@ -423,12 +766,15 @@ function parseCollectionRow(row, options) {
     downloadPageUrl,
     zipUrl,
     isCollection: true,
+    server1WorkerApi,
+    server1FileKey,
+    server1FileName: server1FileKey ? normalizeServer1FileName(null, title) : null,
   });
 }
 
 /**
  * 将普通下载页和合集下载页统一解析为下载清单。
- * 普通页仍使用原有 a.ads 规则；只有 #ch-wrap/.ch-row 会进入合集分支。
+ * 普通页仍使用原有 a.ads 规则并同步提取 Server 1 内联 CONFIG；只有 #ch-wrap/.ch-row 会进入合集分支。
  */
 export function parseDownloadItemsText(
   html,
@@ -441,6 +787,7 @@ export function parseDownloadItemsText(
   } = {},
 ) {
   const source = String(html ?? "");
+  const server1Config = parseServer1ConfigText(source);
   const wrapTag = [...source.matchAll(/<div\b[^>]*>/gi)]
     .map((match) => match[0])
     .find((tag) => quotedAttribute(tag, "id") === "ch-wrap");
@@ -455,7 +802,12 @@ export function parseDownloadItemsText(
     if (!seriesId) throw new WnacgParseError("合集下载页缺少 data-sid。");
     const rows = collectionRowFragments(source);
     const items = rows.map((row) =>
-      parseCollectionRow(row, { sourceAid: seriesId, baseUrl, allowedHost }),
+      parseCollectionRow(row, {
+        sourceAid: seriesId,
+        baseUrl,
+        allowedHost,
+        server1WorkerApi: server1Config.server1WorkerApi,
+      }),
     );
     const uniqueItems = [];
     const seen = new Set();
@@ -502,6 +854,9 @@ export function parseDownloadItemsText(
       downloadPageUrl,
       zipUrl,
       isCollection: false,
+      server1WorkerApi: server1Config.server1WorkerApi,
+      server1FileKey: server1Config.server1FileKey,
+      server1FileName: server1Config.server1FileName,
     })],
   };
 }
@@ -513,6 +868,7 @@ export function parseCollectionChapterPage(
     sourceAid,
     baseUrl = WNACG_ORIGIN,
     allowedHost = DEFAULT_DOWNLOAD_HOST,
+    server1WorkerApi = null,
   } = {},
 ) {
   let data = payload;
@@ -536,6 +892,7 @@ export function parseCollectionChapterPage(
     const downloadAid = String(entry?.id ?? entry?.aid ?? "").trim();
     const title = stripLeadingEpisodePrefix(entry?.name);
     const zipUrl = absoluteUrl(decodeHtmlAttribute(entry?.dl2 || ""), baseUrl);
+    const server1FileKey = typeof entry?.key === "string" ? entry.key.trim() || null : null;
     if (!downloadAid || !title) {
       throw new WnacgParseError("合集章节分页项目缺少有效的 aid 或标题。");
     }
@@ -549,6 +906,9 @@ export function parseCollectionChapterPage(
       downloadPageUrl: `${WNACG_ORIGIN}/download-index-aid-${downloadAid}.html?s=${seriesId}`,
       zipUrl,
       isCollection: true,
+      server1WorkerApi,
+      server1FileKey,
+      server1FileName: server1FileKey ? normalizeServer1FileName(null, title) : null,
     });
   });
 
@@ -603,6 +963,7 @@ export async function resolveDownloadItemsManifest({
   const resolvedBaseUrl = baseUrl || pageUrl;
   const html = await fetchText(pageUrl);
   const officialTitle = parseDownloadTitleText(html) || String(title || "").trim();
+  const pageServer1WorkerApi = parseServer1ConfigText(html).server1WorkerApi;
 
   let manifest;
   try {
@@ -628,7 +989,12 @@ export async function resolveDownloadItemsManifest({
     // 卡片明确标为合集时，不能因下载页缺少 #ch-wrap 而退化为父 aid 的单个 ZIP。
     manifest = parseCollectionChapterPage(
       await fetchText(collectionChapterPageUrl(resolvedAid, 1)),
-      { sourceAid: resolvedAid, baseUrl: WNACG_ORIGIN, allowedHost },
+      {
+        sourceAid: resolvedAid,
+        baseUrl: WNACG_ORIGIN,
+        allowedHost,
+        server1WorkerApi: pageServer1WorkerApi,
+      },
     );
     items = [...manifest.items];
     firstApiPage = 2;
@@ -639,7 +1005,12 @@ export async function resolveDownloadItemsManifest({
     for (let page = firstApiPage; page <= pageCount; page += 1) {
       const result = parseCollectionChapterPage(
         await fetchText(collectionChapterPageUrl(manifest.sourceAid, page)),
-        { sourceAid: manifest.sourceAid, baseUrl: WNACG_ORIGIN, allowedHost },
+        {
+          sourceAid: manifest.sourceAid,
+          baseUrl: WNACG_ORIGIN,
+          allowedHost,
+          server1WorkerApi: pageServer1WorkerApi,
+        },
       );
       items.push(...result.items);
     }

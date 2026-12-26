@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "wnACG 更新助手",
-  "version": "1.5.26",
+  "version": "1.6.0",
   "description": "手动检查 wnACG 漫画更新，通过浮窗或侧栏批量下载。",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "activeTab", "scripting", "downloads", "sidePanel", "alarms", "offscreen"],
   "optional_permissions": ["nativeMessaging"],
   "host_permissions": [
     "https://www.wnacg.com/*",
-    "https://*.wn01.download/*"
+    "https://*.wn01.download/*",
+    "https://*.wcdn.date/*"
   ],
   "icons": {
     "16": "icons/icon-16.png",

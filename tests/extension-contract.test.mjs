@@ -7,7 +7,7 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 test("manifest 使用 Side Panel 常驻管理界面", async () => {
   const manifest = JSON.parse(await read("manifest.json"));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.5.26");
+  assert.equal(manifest.version, "1.6.0");
   assert.equal(manifest.minimum_chrome_version, "116");
   assert.deepEqual(manifest.permissions, [
     "storage",
@@ -22,6 +22,7 @@ test("manifest 使用 Side Panel 常驻管理界面", async () => {
   assert.deepEqual(manifest.host_permissions, [
     "https://www.wnacg.com/*",
     "https://*.wn01.download/*",
+    "https://*.wcdn.date/*",
   ]);
   assert.equal(manifest.action.default_popup, undefined);
   assert.deepEqual(manifest.side_panel, { default_path: "app.html" });
@@ -398,5 +399,9 @@ test("浮窗与侧栏批量下载共用按主机限流与有限退避调度模�
   assert.match(app, /panelZipScheduler\.run\(/);
   assert.match(throttle, /export const DEFAULT_MAX_PER_HOST = 1;/);
   assert.match(throttle, /export const DEFAULT_HOST_COOLDOWN_MS = 400;/);
+  assert.match(throttle, /export const SERVER1_MAX_PER_HOST = 3;/);
+  assert.match(throttle, /export const SERVER1_HOST_COOLDOWN_MS = 0;/);
   assert.match(throttle, /export const DEFAULT_MAX_RETRIES = 2;/);
+  assert.match(throttle, /export async function requestServer1DownloadUrl\(/);
+  assert.match(throttle, /export async function openValidatedZipStream\(/);
 });

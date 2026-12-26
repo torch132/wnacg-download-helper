@@ -4,13 +4,20 @@ import {
   DEFAULT_HOST_COOLDOWN_MS,
   DEFAULT_MAX_PER_HOST,
   DEFAULT_MAX_RETRIES,
+  SERVER1_HOST_COOLDOWN_MS,
+  SERVER1_MAX_PER_HOST,
   computeRetryDelayMs,
   createHostDownloadScheduler,
   createRetryableZipError,
   extractUrlHost,
   formatServerFailedError,
   formatZipHttpError,
-  parseRetryAfterMs
+  isPreWriteFallbackError,
+  isRetryableBeforeWriteError,
+  openValidatedZipStream,
+  parseRetryAfterMs,
+  requestServer1DownloadUrl,
+  resolveHostPolicy
 } from "../download-throttle.js";
 
 test("parseRetryAfterMs 支持秒数、小数秒、HTTP-date 与无效值回退", () => {
@@ -273,4 +280,197 @@ test("槽位所有权移交防插队：唤醒队首期间同步到达的新任�
   await Promise.all([p2, p3]);
   assert.equal(peak, 1);
   assert.deepEqual(order, ["start-1", "end-1", "start-2", "end-2", "start-3", "end-3"]);
+});
+
+test("按主机并发策略：*.wcdn.date 允许 3 路真并发与 0ms 冷却，*.wn01.download 严格保持 1 并发与 400ms 冷却", async () => {
+  assert.equal(SERVER1_MAX_PER_HOST, 3);
+  assert.equal(SERVER1_HOST_COOLDOWN_MS, 0);
+  assert.deepEqual(resolveHostPolicy("d1.wcdn.date"), { isServer1: true, maxPerHost: 3, hostCooldownMs: 0 });
+  assert.deepEqual(resolveHostPolicy("dl1.wn01.download"), { isServer1: false, maxPerHost: 1, hostCooldownMs: 400 });
+
+  const sleeps = [];
+  const gates = new Map();
+  let activeS1 = 0;
+  let peakS1 = 0;
+  let activeS2 = 0;
+  let peakS2 = 0;
+  let fakeNow = 20_000;
+
+  const scheduler = createHostDownloadScheduler({
+    now: () => fakeNow,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      fakeNow += ms;
+    }
+  });
+
+  // 启动 5 条同主机 d1.wcdn.date 任务，验证首批同时运行 3 路且 0ms 冷却
+  const s1Tasks = [1, 2, 3, 4, 5].map((id) =>
+    scheduler.run(`https://d1.wcdn.date/download?key=down%2F${id}.zip`, async ({ isServer1 }) => {
+      assert.equal(isServer1, true);
+      activeS1 += 1;
+      peakS1 = Math.max(peakS1, activeS1);
+      const gate = Promise.withResolvers();
+      gates.set(`s1-${id}`, gate);
+      await gate.promise;
+      activeS1 -= 1;
+      return id;
+    })
+  );
+
+  await Promise.resolve();
+  assert.equal(activeS1, 3, "d1.wcdn.date 首批应放行 3 路并发");
+  assert.equal(peakS1, 3);
+  assert.equal(gates.has("s1-4"), false, "第 4 路应排队等待槽位释放");
+
+  gates.get("s1-1").resolve();
+  await s1Tasks[0];
+  await Promise.resolve();
+  assert.equal(gates.has("s1-4"), true, "释放 1 槽位后第 4 路应无冷却立即补位");
+  assert.equal(peakS1, 3);
+
+  gates.get("s1-2").resolve();
+  gates.get("s1-3").resolve();
+  await Promise.all([s1Tasks[1], s1Tasks[2]]);
+  await Promise.resolve();
+  assert.equal(gates.has("s1-5"), true);
+  gates.get("s1-4").resolve();
+  gates.get("s1-5").resolve();
+  assert.deepEqual(await Promise.all(s1Tasks), [1, 2, 3, 4, 5]);
+  assert.equal(peakS1, 3);
+  assert.deepEqual(sleeps, [], "*.wcdn.date 不应插入 400ms 冷却");
+
+  // 同一调度器下切到 dl1.wn01.download 仍严格 1 并发 + 400ms 冷却
+  const s2Tasks = [1, 2].map((id) =>
+    scheduler.run(`https://dl1.wn01.download/${id}.zip`, async ({ isServer1 }) => {
+      assert.equal(isServer1, false);
+      activeS2 += 1;
+      peakS2 = Math.max(peakS2, activeS2);
+      await Promise.resolve();
+      activeS2 -= 1;
+      return id;
+    })
+  );
+  assert.deepEqual(await Promise.all(s2Tasks), [1, 2]);
+  assert.equal(peakS2, 1);
+  assert.deepEqual(sleeps, [400]);
+});
+
+test("requestServer1DownloadUrl 正常签链与各类失败均返回结构化降级原因", async () => {
+  // 1. 缺 fileKey
+  const noKey = await requestServer1DownloadUrl({ fileKey: "  " });
+  assert.equal(noKey.ok, false);
+  assert.equal(noKey.stage, "validate");
+
+  // 2. 不受信任的 workerApi（外域 / HTTP / 带凭据）
+  for (const badApi of [
+    "https://evil.test/api/generate-link",
+    "http://d1.wcdn.date/api/generate-link",
+    "https://user:pass@d1.wcdn.date/api/generate-link"
+  ]) {
+    const bad = await requestServer1DownloadUrl({ fileKey: "down/a.zip", workerApi: badApi });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.stage, "validate");
+  }
+
+  // 3. 完整签链成功（含缺省 workerApi 回退默认 d1.wcdn.date）
+  const calls = [];
+  const signed = await requestServer1DownloadUrl({
+    fileKey: "down/1/a.zip",
+    fileName: "测试 1話.zip",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, credentials: init.credentials, body: init.body });
+      if (url.includes("act=permission")) {
+        return new Response(JSON.stringify({ allowed: true, msg: "" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        success: true,
+        url: "https://d1.wcdn.date/download?key=down%2F1%2Fa.zip&expiry=999&sign=abcd"
+      }), { status: 200 });
+    }
+  });
+  assert.equal(signed.ok, true);
+  assert.equal(signed.url, "https://d1.wcdn.date/download?key=down%2F1%2Fa.zip&expiry=999&sign=abcd");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "https://www.wnacg.com/?ctl=download&act=permission");
+  assert.equal(calls[0].credentials, "include");
+  assert.equal(calls[1].url, "https://d1.wcdn.date/api/generate-link");
+  assert.equal(calls[1].method, "POST");
+  assert.equal(calls[1].credentials, "omit");
+  assert.deepEqual(JSON.parse(calls[1].body), { file_key: "down/1/a.zip", file_name: "测试 1話.zip" });
+
+  // 4. permission 返回 allowed: false
+  const denied = await requestServer1DownloadUrl({
+    fileKey: "down/1/a.zip",
+    fetchImpl: async () => new Response(JSON.stringify({ allowed: false, msg: "今日额度已满" }), { status: 200 })
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.stage, "permission");
+  assert.match(denied.reason, /今日额度已满/);
+
+  // 5. permission 非 200 或异常
+  const perm500 = await requestServer1DownloadUrl({
+    fileKey: "down/1/a.zip",
+    fetchImpl: async () => new Response("err", { status: 503 })
+  });
+  assert.equal(perm500.ok, false);
+  assert.equal(perm500.stage, "permission");
+
+  // 6. generate-link 返回不受信任 URL 或 success: false
+  const badUrl = await requestServer1DownloadUrl({
+    fileKey: "down/1/a.zip",
+    fetchImpl: async (url) => {
+      if (url.includes("act=permission")) return new Response(JSON.stringify({ allowed: true }), { status: 200 });
+      return new Response(JSON.stringify({ success: true, url: "https://evil.test/download?key=a" }), { status: 200 });
+    }
+  });
+  assert.equal(badUrl.ok, false);
+  assert.equal(badUrl.stage, "generate-link");
+  assert.match(badUrl.reason, /不受信任/);
+
+  const genFail = await requestServer1DownloadUrl({
+    fileKey: "down/1/a.zip",
+    fetchImpl: async (url) => {
+      if (url.includes("act=permission")) return new Response(JSON.stringify({ allowed: true }), { status: 200 });
+      return new Response(JSON.stringify({ success: false, msg: "签名失败" }), { status: 200 });
+    }
+  });
+  assert.equal(genFail.ok, false);
+  assert.equal(genFail.stage, "generate-link");
+  assert.match(genFail.reason, /签名失败/);
+});
+
+test("openValidatedZipStream 区分 Server 1 写前可降级错误与 Server 2 可退避重试错误", async () => {
+  // Server 1 HTTP 503 -> 写前可降级（不走 Server 2 重试标记）
+  await assert.rejects(
+    () => openValidatedZipStream("https://d1.wcdn.date/download?key=a", {
+      allowFallback: true,
+      allowRetry: false,
+      fetchImpl: async () => new Response("503", { status: 503 })
+    }),
+    (err) => isPreWriteFallbackError(err) && !isRetryableBeforeWriteError(err)
+  );
+
+  // Server 1 非 ZIP 魔数首包 -> 写前可降级
+  await assert.rejects(
+    () => openValidatedZipStream("https://d1.wcdn.date/download?key=a", {
+      allowFallback: true,
+      allowRetry: false,
+      fetchImpl: async () => new Response(new Uint8Array([0x3c, 0x68, 0x74, 0x6d]), {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" }
+      })
+    }),
+    (err) => isPreWriteFallbackError(err)
+  );
+
+  // Server 2 HTTP 503 -> 写前可重试（不标记 fallback）
+  await assert.rejects(
+    () => openValidatedZipStream("https://dl1.wn01.download/a.zip", {
+      allowFallback: false,
+      allowRetry: true,
+      fetchImpl: async () => new Response("503", { status: 503, headers: { "retry-after": "2" } })
+    }),
+    (err) => isRetryableBeforeWriteError(err) && !isPreWriteFallbackError(err) && err.retryAfter === "2"
+  );
 });

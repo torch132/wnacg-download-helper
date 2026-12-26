@@ -135,6 +135,23 @@ test("下载页只接受受信任域名上的 HTTPS ZIP 备用直链", async () 
   assert.equal(core.isAllowedDownloadUrl("http://dl1.wn01.download/file.zip"), false);
   assert.equal(core.isAllowedDownloadUrl("https://wn01.download.evil.test/file.zip"), false);
   assert.equal(core.isAllowedDownloadUrl("https://dl1.wn01.download/file.exe"), false);
+  assert.equal(core.isAllowedDownloadUrl("https://user:pass@dl1.wn01.download/file.zip"), false);
+  assert.equal(core.isAllowedDownloadUrl("https://dl1.wn01.download:8443/file.zip"), false);
+  assert.equal(
+    core.isAllowedDownloadUrl("https://d1.wcdn.date/download?key=down%2F1.zip&expiry=1&sign=abc"),
+    true,
+  );
+  assert.equal(core.isAllowedServer1Url("https://d1.wcdn.date/api/generate-link"), true);
+  assert.equal(core.isAllowedServer1Url("https://d2.wcdn.date/download?key=a"), true);
+  assert.equal(core.isAllowedServer1Url("http://d1.wcdn.date/download?key=a"), false);
+  assert.equal(core.isAllowedServer1Url("https://user:pass@d1.wcdn.date/download?key=a"), false);
+  assert.equal(core.isAllowedServer1Url("https://d1.wcdn.date:8443/download?key=a"), false);
+  assert.equal(core.isAllowedServer1Url("https://wcdn.date.evil.test/download?key=a"), false);
+  assert.equal(core.isAllowedServer1Url("https://dl1.wn01.download/file.zip"), false);
+  assert.equal(core.isAllowedServer1Url("https://d1.wcdn.date/"), false);
+  assert.equal(core.isAllowedDownloadUrl("http://d1.wcdn.date/download?key=a"), false);
+  assert.equal(core.isAllowedDownloadUrl("https://user:pass@d1.wcdn.date/download?key=a"), false);
+  assert.equal(core.isAllowedDownloadUrl("https://wcdn.date.evil.test/download?key=a"), false);
 });
 
 test("parseDownloadPageHtml 拒绝仅含不可信链接的页面", () => {
@@ -166,6 +183,9 @@ test("parseDownloadItemsText 保持普通下载页兼容并生成稳定身份", 
     downloadPageUrl: "https://www.wnacg.com/download-index-aid-384585.html",
     zipUrl: "https://dl1.wn01.download/down/9999/0123456789abcdef0123456789abcdef.zip?n=%E6%B8%AC%E8%A9%A6%E6%BC%AB%E7%95%AB",
     isCollection: false,
+    server1WorkerApi: null,
+    server1FileKey: null,
+    server1FileName: null,
   }]);
   assert.equal(core.parseDownloadPageText(html), result.items[0].zipUrl);
 });
@@ -203,6 +223,9 @@ test("parseDownloadItemsText 将合集父 aid 展开为可信 ZIP 子章节", as
       downloadPageUrl: "https://www.wnacg.com/download-index-aid-213231.html?s=388288",
       zipUrl: "https://dl1.wn01.download/down/213231/a.zip?n=a",
       isCollection: true,
+      server1WorkerApi: core.DEFAULT_SERVER1_WORKER_API,
+      server1FileKey: "down/a.zip",
+      server1FileName: "朋友的媽媽 外傳1-3話.zip",
     },
     {
       recordKey: "bundle:388288:215244",
@@ -213,6 +236,9 @@ test("parseDownloadItemsText 将合集父 aid 展开为可信 ZIP 子章节", as
       downloadPageUrl: "https://www.wnacg.com/download-index-aid-215244.html?s=388288",
       zipUrl: "https://dl2.wn01.download/down/215244/b.zip?n=b&x=1",
       isCollection: true,
+      server1WorkerApi: core.DEFAULT_SERVER1_WORKER_API,
+      server1FileKey: "down/b.zip",
+      server1FileName: "朋友的媽媽 外傳4-5話.zip",
     },
   ]);
 });
@@ -266,6 +292,9 @@ test("parseCollectionChapterPage 解析超过首屏的合集章节分页", () =>
     downloadPageUrl: "https://www.wnacg.com/download-index-aid-300031.html?s=388288",
     zipUrl: "https://dl3.wn01.download/down/300031/c.zip?n=c&x=1",
     isCollection: true,
+    server1WorkerApi: core.DEFAULT_SERVER1_WORKER_API,
+    server1FileKey: "down/300031/c.zip",
+    server1FileName: "朋友的媽媽 外傳61-62話.zip",
   });
   assert.deepEqual(
     core.parseCollectionChapterPage({ code: 0, list: [], total: 35, page: 3, limit: 30 }, { sourceAid: "388288" }).items,
@@ -851,4 +880,74 @@ test("reconcileEquivalentChapterUpdates 使用 Map 分桶后与复杂归并规�
   assert.equal(merged[1].recordKey, "bundle:91:2");
   assert.equal(merged[1].status, "downloaded");
   assert.equal(merged[2].recordKey, "bundle:92:2");
+});
+
+test("parseServer1ConfigText 与 parseDownloadItemsText 安全解析单话 CONFIG（含转义、单双引号与花括号）", () => {
+  const html = `<!doctype html><html><head><title>測試漫畫 1話.zip 下載 - 紳士漫畫</title></head><body>
+    <a class="ads" href="//dl1.wn01.download/down/418875/test.zip?n=1">備用下載</a>
+    <script>
+      const CONFIG = {
+        /* 注释里的 } 不应截断 */
+        WORKER_API: "https:\\/\\/d1.wcdn.date\\/api\\/generate-link",
+        'FILE_KEY': 'down\\/2026\\/abc_123.zip',
+        "FILE_NAME": "測試 \\"引號\\" '單引號' {花括號} \\u4e2d\\u6587.zip",
+        EXTRA: { nested: 1 }
+      };
+    </script>
+  </body></html>`;
+
+  const parsedConfig = core.parseServer1ConfigText(html);
+  assert.deepEqual(parsedConfig, {
+    server1WorkerApi: "https://d1.wcdn.date/api/generate-link",
+    server1FileKey: "down/2026/abc_123.zip",
+    server1FileName: "測試 \"引號\" '單引號' {花括號} 中文.zip",
+  });
+
+  const manifest = core.parseDownloadItemsText(html, {
+    sourceAid: "418875",
+    pageUrl: "https://www.wnacg.com/download-index-aid-418875.html",
+  });
+  assert.equal(manifest.items[0].zipUrl, "https://dl1.wn01.download/down/418875/test.zip?n=1");
+  assert.equal(manifest.items[0].server1WorkerApi, "https://d1.wcdn.date/api/generate-link");
+  assert.equal(manifest.items[0].server1FileKey, "down/2026/abc_123.zip");
+  assert.equal(manifest.items[0].server1FileName, "測試 \"引號\" '單引號' {花括號} 中文.zip");
+
+  // 畸形 CONFIG 不应抛错，仍可安全回退 Server 2
+  const brokenHtml = `<a class="ads" href="https://dl1.wn01.download/down/1/a.zip">dl</a><script>const CONFIG = { FILE_KEY: "unterminated</script>`;
+  const brokenManifest = core.parseDownloadItemsText(brokenHtml, { sourceAid: "1" });
+  assert.equal(brokenManifest.items[0].zipUrl, "https://dl1.wn01.download/down/1/a.zip");
+  assert.equal(brokenManifest.items[0].server1FileKey, null);
+  assert.equal(brokenManifest.items[0].server1WorkerApi, null);
+});
+
+test("resolveDownloadItemsManifest 将合集页 WORKER_API 传递给章节分页解析", async () => {
+  const manifest = await core.resolveDownloadItemsManifest({
+    aid: "980",
+    title: "跨页合集",
+    isCollection: true,
+    fetchText: async (url) => {
+      if (url.includes("download-index")) {
+        return `<div id="ch-wrap" data-sid="980" data-total="2" data-limit="1">
+          <div class="ch-row" data-key="down/980/1.zip">
+            <a class="ch-info" href="/download-index-aid-981.html?s=980"><span class="ch-name">跨页合集 1話</span></a>
+            <a class="ch-dl2" href="https://dl1.wn01.download/981.zip">dl2</a>
+          </div>
+        </div><script>const WORKER_API = 'https://d2.wcdn.date/api/generate-link';</script>`;
+      }
+      return JSON.stringify({
+        code: 0,
+        sid: "980",
+        total: 2,
+        limit: 1,
+        page: 2,
+        list: [{ id: "982", name: "第2話 跨页合集 2話", key: "down/980/2.zip", dl2: "https://dl1.wn01.download/982.zip" }],
+      });
+    },
+  });
+  assert.equal(manifest.items.length, 2);
+  assert.equal(manifest.items[0].server1WorkerApi, "https://d2.wcdn.date/api/generate-link");
+  assert.equal(manifest.items[0].server1FileKey, "down/980/1.zip");
+  assert.equal(manifest.items[1].server1WorkerApi, "https://d2.wcdn.date/api/generate-link");
+  assert.equal(manifest.items[1].server1FileKey, "down/980/2.zip");
+  assert.equal(manifest.items[1].server1FileName, "跨页合集 2話.zip");
 });
